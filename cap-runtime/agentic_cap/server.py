@@ -276,7 +276,7 @@ def main():
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8120)
     parser.add_argument('--records', default='./robot-records')
-    parser.add_argument('--backend', choices=['cap', 'fixture'], default='cap')
+    parser.add_argument('--backend', choices=['tabletop', 'fixture', 'cap'], default='tabletop')
     parser.add_argument('--upstream', help='Existing CaP-X checkout')
     parser.add_argument('--evaluation', action='store_true', help='Record private scoring; never expose to the model')
     args = parser.parse_args()
@@ -287,6 +287,9 @@ def main():
         from .fixture import FixtureBackend
         from .tabletop_fixture import TabletopFixtureBackend
         factory = lambda episode: TabletopFixtureBackend(episode) if episode.task == 'tabletop' else FixtureBackend(episode)
+    elif args.backend == 'tabletop':
+        from .tabletop_backend import TabletopBackend
+        factory = lambda episode: TabletopBackend(episode, evaluation=args.evaluation)
     else:
         from .cap_backend import CaPBackend
         from .tabletop_backend import TabletopBackend
