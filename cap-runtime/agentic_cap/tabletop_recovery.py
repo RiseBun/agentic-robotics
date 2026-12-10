@@ -12,9 +12,10 @@ def operation(node):
     return dict(name=node['skills'][0],arguments=copy.deepcopy(node['arguments']))
 
 def context_for(skill,goal_version,snapshot,segments):
-    name=skill['name'];args=skill['arguments'];obj=args['object']
-    relevant={obj,args.get('support')}-{None}
+    name=skill['name'];args=skill['arguments']
+    obj=args.get('object') or args.get('target') or args.get('query')
     versions=snapshot.get('object_versions',{})
+    relevant={x for x in (obj,args.get('support')) if x is not None and (name in GUARDED or x in versions)}
     # A held object's travel/retreat does not repair a placement failure.
     watched=set(versions)-{obj} if name=='replan_grip_pose' else relevant if name=='acquire_object' else relevant-{obj}
     observations={};grasp=None

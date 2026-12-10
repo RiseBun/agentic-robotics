@@ -595,15 +595,29 @@ class Episode:
                 else:
                     segment['stage_verification'] = dict(status='unknown', reason='Segment did not complete' if condition else 'No public postcondition declared')
                 system = self.observe()['system']
+                primitive_spec = None
+                if segment.get('skill'):
+                    try:
+                        cand = self.skill_definition(segment['skill']['name'])
+                        if cand.get('kind') == 'primitive':
+                            primitive_spec = cand
+                    except Exception:
+                        primitive_spec = None
                 if segment.get('task_binding'):
                     conditions = segment['task_binding']['postconditions']
                     checked = [dict(condition=item, fact=system['world']['facts'][item['fact']]) for item in conditions]
                     known_wrong = any(row['fact']['status'] not in {'unknown', row['condition']['expected']} for row in checked)
                     all_match = all(row['fact']['status'] == row['condition']['expected'] for row in checked)
-                    result = ('unknown' if segment['execution'] != 'completed' or unavailable or not checked else
-                              'failed' if known_wrong else 'verified' if all_match else 'unknown')
-                    segment['node_verification'] = dict(status=result, conditions=checked,
-                        reason='Runtime_task_node_postconditions' if result != 'unknown' else 'node_effect_not_established')
+                    if primitive_spec is not None and not checked:
+                        prim_status = (segment.get('primitive_result') or {}).get('status')
+                        result = ('unknown' if segment['execution'] != 'completed' or unavailable else
+                                  prim_status if prim_status in {'verified', 'failed', 'unknown'} else 'verified')
+                        reason = 'universal_primitive_result' if result != 'unknown' else 'primitive_evidence_unknown'
+                    else:
+                        result = ('unknown' if segment['execution'] != 'completed' or unavailable or not checked else
+                                  'failed' if known_wrong else 'verified' if all_match else 'unknown')
+                        reason = 'Runtime_task_node_postconditions' if result != 'unknown' else 'node_effect_not_established'
+                    segment['node_verification'] = dict(status=result, conditions=checked, reason=reason)
                     self.event('task_node_checked', segment_id=segment['id'], node_id=segment['task_binding']['node_id'],
                                result=segment['node_verification'])
                     if result != 'verified' and segment['execution'] == 'completed' and not segment.get('feedback'):
@@ -616,11 +630,17 @@ class Episode:
                     checked = {key.format(**segment['skill']['arguments']): facts[key.format(**segment['skill']['arguments'])]
                                for key in spec['ensures']}
                     statuses = [item['status'] for item in checked.values()]
-                    effect = ('unknown' if segment['execution'] != 'completed' or unavailable else
-                              'failed' if 'failed' in statuses else
-                              'verified' if all(item == 'verified' for item in statuses) else 'unknown')
-                    segment['skill_verification'] = dict(status=effect, facts=checked,
-                        reason='registered_skill_public_postconditions' if effect != 'unknown' else 'skill_not_completed_or_evidence_insufficient')
+                    if primitive_spec is not None and not checked:
+                        prim_status = (segment.get('primitive_result') or {}).get('status')
+                        effect = ('unknown' if segment['execution'] != 'completed' or unavailable else
+                                  prim_status if prim_status in {'verified', 'failed', 'unknown'} else 'verified')
+                        skill_reason = 'universal_primitive_result' if effect != 'unknown' else 'primitive_evidence_unknown'
+                    else:
+                        effect = ('unknown' if segment['execution'] != 'completed' or unavailable else
+                                  'failed' if 'failed' in statuses else
+                                  'verified' if all(item == 'verified' for item in statuses) else 'unknown')
+                        skill_reason = 'registered_skill_public_postconditions' if effect != 'unknown' else 'skill_not_completed_or_evidence_insufficient'
+                    segment['skill_verification'] = dict(status=effect, facts=checked, reason=skill_reason)
                     self.event('skill_postcondition_checked', segment_id=segment['id'], result=segment['skill_verification'])
                 if segment.get('task_binding'):
                     segment['task_outcome'] = TaskExecutive.outcome(segment)

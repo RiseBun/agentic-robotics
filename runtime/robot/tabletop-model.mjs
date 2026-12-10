@@ -53,16 +53,41 @@ independent Runtime check; your statement or successful function return is not c
 Retrieved experiences are historical proposals: check capability/frame/evidence conditions,
 rebind objects, and submit their steps through the same current plan and Runtime guards.`;
 
+export const UNIVERSAL_PRIMITIVES_ADDENDUM = `
+Universal upper-body primitives are enabled via the robot capability manifest (system_description.capabilities & system_description.primitives).
+Prefer registered macro-skills (acquire_object/place_object/place_in_region) for standard pick-and-place, and compose universal primitives (localize_3d, propose_contact, look_at, move_free, move_compliant, rotate_tool, control_ee, retract_safe, verify_state) for non-pick-and-place or unseen operations (push, press, pull, slide, reorient, active inspection).
+Capability gating is authoritative: call ONLY primitives and parameter modes advertised in system_description.primitives. Never call bimanual primitives on a single-arm robot or force/torque stop parameters when force_sensing is "none". Respect workspace_bounds_m and step limits; Runtime rejects out-of-envelope calls.
+For run_skill ALWAYS use exact flat shape (NEVER task_ref, NEVER extra fields): {"decision":"run_skill","message":"brief","subgoal":"brief","remaining_steps":[],"state_id":"<robot_system.state_id>","task_node":"<ready_node.id>","skill":{"name":"<skill_name>","arguments":{...}}}.
+For push/nudge tasks you may use goal condition {"predicate":"moved","object":"<id>","min_distance_m":0.03}. To physically push an object: (1) localize_3d + propose_contact(mode="push"); (2) control_ee(arm="primary",command="close") so fingers act as a rigid pusher; (3) move_free to candidate.approach_xyz then move_compliant down to candidate.contact_xyz; (4) move_compliant purely horizontally along candidate.push_delta_xyz; (5) retract_safe + control_ee(command="open"). NEVER invent or put placeholder [0,0,0] coordinates in propose_plan: submit a perception-only plan (localize_3d + propose_contact) FIRST, execute those nodes, read the returned real coordinates from recent_attempts[*].primitive_result, and THEN submit a second propose_plan with the motion nodes.`;
+
+export function tabletopPromptForContext(context = {}) {
+  const desc = context.system_description || context.robot_system?.description || null;
+  const hasPrimitives = Boolean(desc?.primitives && Object.keys(desc.primitives).length > 0);
+  return TABLETOP_SYSTEM + (hasPrimitives ? UNIVERSAL_PRIMITIVES_ADDENDUM : '');
+}
+
+export function stripReasoningTags(text) {
+  return String(text || '')
+    .trim()
+    .replace(/^<think>[\s\S]*?<\/think>\s*/i, '')
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+}
+
 export function parseTabletopDecision(text, context = {}) {
-  const v=JSON.parse(text.trim().replace(/^```(?:json)?\s*/i,'').replace(/\s*```$/,''));
+  const v=JSON.parse(stripReasoningTags(text));
   if (!v || !['observe','propose_plan','run_skill','run_code','ask_user','finish'].includes(v.decision)) throw new Error('Invalid tabletop decision');
   if ((v.subgoal!==undefined && typeof v.subgoal!=='string') || typeof v.message!=='string' || v.message.length>8000 || !Array.isArray(v.remaining_steps) || v.remaining_steps.length>24 || v.remaining_steps.some(x=>typeof x!=='string')) throw new Error('Invalid tabletop explanation');
   const goal=g=>{
     if (!g || typeof g!=='object' || Array.isArray(g) || Object.keys(g).join()!=='all' || !Array.isArray(g.all) || !g.all.length || g.all.length>12) throw new Error('Invalid conjunctive goal');
-    const fields={holding:['object'],on:['object','support'],in_region:['object','region'],empty_gripper:[]};
+    const fields={holding:['object'],on:['object','support'],in_region:['object','region'],empty_gripper:[],moved:['object']};
+    const optionalNumeric={moved:['min_distance_m']};
     for (const c of g.all) {
       const keys=fields[c?.predicate];
-      if (!keys || Object.keys(c).length!==keys.length+1 || Object.keys(c).some(k=>k!=='predicate'&&!keys.includes(k)) || keys.some(k=>typeof c[k]!=='string')) throw new Error('Invalid goal predicate');
+      const opt=optionalNumeric[c?.predicate]||[];
+      if (!keys || keys.some(k=>typeof c[k]!=='string') || Object.keys(c).some(k=>k!=='predicate'&&!keys.includes(k)&&!opt.includes(k))) throw new Error('Invalid goal predicate');
+      for (const ok of opt) if (c[ok]!==undefined && (typeof c[ok]!=='number' || !Number.isFinite(c[ok]))) throw new Error('Invalid goal predicate');
     }
   };
   if (v.goal!==undefined) goal(v.goal);

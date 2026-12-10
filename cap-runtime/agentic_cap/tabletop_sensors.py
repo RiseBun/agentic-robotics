@@ -4,6 +4,7 @@ Thresholds are development defaults, not yet frozen or a physical benchmark clai
 No simulator handles or object ground truth are accepted by this module.
 """
 import copy
+import os
 import time
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -49,7 +50,7 @@ def geometry(camera,mask):
         point_count=len(pts),scope='visible_surface_only',captured_at=camera['captured_at'])
 
 
-def support_extent_assessment(current,reference):
+def support_extent_assessment(current,reference,*,allow_edge_region=True):
     """Explain the same conservative completion used by the public verifier."""
     def gap(reason,**details):return dict(status='unknown',reason=reason,**details)
     if not current:return gap('current_support_surface_missing')
@@ -64,6 +65,10 @@ def support_extent_assessment(current,reference):
     if len(missing)==1:
         axis=int(missing[0]);normal=np.array(current.get('plane_normal_xyz',[0,0,0]))
         if abs(normal[axis])<.95 or current.get('plane_residual_m',1)>.003:
+            if allow_edge_region and os.environ.get('TABLETOP_EDGE_SUPPORT','0')=='1':
+                from .tabletop_edge_support import validated_region
+                region=validated_region(current,reference)
+                if region is not None:return dict(status='available',reason='current_natural_edges_support_conservative_region',surface=region,**metrics)
             return gap('missing_extent_requires_current_planar_side',**metrics)
         camera=np.array(current.get('camera_center_world',[0,0,0]))
         face=float(current['surface_median_xyz'][axis]);width=float(expected[axis])
@@ -82,9 +87,9 @@ def support_extent_assessment(current,reference):
     return dict(status='available',reason='current_surface_supports_extent',surface=result,**metrics)
 
 
-def support_surface(current,reference):
+def support_surface(current,reference,*,allow_edge_region=True):
     """Complete measured geometry under the unchanged public evidence rules."""
-    return support_extent_assessment(current,reference).get('surface')
+    return support_extent_assessment(current,reference,allow_edge_region=allow_edge_region).get('surface')
 
 
 def verify(goal,snapshot,history,reference,custody=None):
@@ -98,7 +103,7 @@ def verify(goal,snapshot,history,reference,custody=None):
         return o
     recent=[h for h in history if h['control_step']<=snapshot['control_step'] and h['captured_at']>=snapshot['captured_at']-.9]
     temporal=len(recent)>=THRESHOLDS['minimum_samples'] and recent[-1]['captured_at']-recent[0]['captured_at']>=THRESHOLDS['window_seconds']
-    def check(c):
+    def check(c,*,allow_edge_support=True):
         pred=c['predicate'];obj=c.get('object');o=visible(obj)
         if pred=='region':return known(c['region'] in cat['regions'],'calibrated_static_region')
         if pred=='visible':return known(True,'current_rgbd_segment') if o else unknown('object_not_observed')
@@ -120,7 +125,7 @@ def verify(goal,snapshot,history,reference,custody=None):
             for other,d in cat['objects'].items():
                 if other!=obj and d.get('movable',False) and visible(other) is None:unobserved.append(other)
                 if other==obj or not d.get('movable',False):continue
-                relation=check(dict(predicate='on',object=other,support=obj))
+                relation=check(dict(predicate='on',object=other,support=obj),allow_edge_support=False)
                 if relation['status']=='verified':blockers.append(other)
             if not blockers and unobserved:return dict(status='unknown',reason='catalog_objects_unobserved_in_access_check',objects=unobserved)
             result=known(not blockers,'observed_top_grasp_blockers' if blockers else 'no_observed_top_grasp_blocker')
@@ -130,6 +135,15 @@ def verify(goal,snapshot,history,reference,custody=None):
             q=snapshot.get('gripper_joint_positions',[])
             if len(q)!=2:return unknown('gripper_encoder_unavailable')
             return known(max(q)>.03 or max(q)<.006,'gripper_encoder_open_or_closed_empty')
+        if pred=='moved':
+            if not o or obj not in reference:return unknown('moved_object_geometry_or_baseline_unavailable')
+            init_xy=np.array(reference[obj]['surface_median_xyz'][:2],dtype=float)
+            cur_xy=np.array(o['surface_median_xyz'][:2],dtype=float)
+            dist_xy=float(np.linalg.norm(cur_xy-init_xy))
+            min_d=float(c.get('min_distance_m',0.03))
+            res=known(dist_xy>=min_d,'public_rgbd_horizontal_displacement' if dist_xy>=min_d else 'public_object_displacement_below_threshold')
+            res['metrics']=dict(displacement_xy_m=round(dist_xy,5),min_distance_m=min_d,initial_xy=init_xy.tolist(),current_xy=cur_xy.tolist())
+            return res
         if not temporal:return unknown('public_temporal_window_incomplete')
         if pred=='holding':
             if not o or obj not in reference:return unknown('holding_surface_or_reference_unavailable')
@@ -193,12 +207,14 @@ def verify(goal,snapshot,history,reference,custody=None):
                 if support=='table':return known(abs(bottom-.8)<.018,'public_object_bottom_at_calibrated_table')
                 if not sup:return unknown('support_geometry_unavailable')
                 if cat['objects'][support]['shape']=='box':
-                    sup=support_surface(sup,reference.get(support))
+                    sup=support_surface(sup,reference.get(support),allow_edge_region=allow_edge_support)
                     if sup is None:return unknown('support_extent_not_established_from_current_surface')
                 slo=np.array(sup['surface_q02_xyz']);shi=np.array(sup['surface_q98_xyz'])
                 center=(lo[:2]+hi[:2])/2
                 overlap=np.maximum(0,np.minimum(hi[:2],shi[:2])-np.maximum(lo[:2],slo[:2]))
                 contained=np.all(center>=slo[:2]+.003) and np.all(center<=shi[:2]-.003) and np.prod(overlap)/max(1e-9,np.prod(hi[:2]-lo[:2]))>.4
+                if not contained and sup.get('completion',{}).get('method')=='current_top_table_edges_and_measured_size_inset':
+                    return unknown('object_outside_certified_support_subset_not_full_extent')
                 result=known(contained and abs(bottom-shi[2])<.018,'visible_footprint_and_support_height')
                 result['metrics']=dict(object_center_xy=center.tolist(),support_lower_xy=slo[:2].tolist(),support_upper_xy=shi[:2].tolist(),
                     center_clearance_m=float(np.min(np.r_[center-slo[:2],shi[:2]-center])),
@@ -212,7 +228,7 @@ def verify(goal,snapshot,history,reference,custody=None):
             # retain observed extrema, and require clearance for measurement error.
             if np.any(lo[:2]<rlo) or np.any(hi[:2]>rhi):
                 return known(False,'visible_surface_outside_calibrated_region')
-            completed=support_surface(o,ref) if cat['objects'][obj]['shape']=='box' else o
+            completed=support_surface(o,ref,allow_edge_region=False) if cat['objects'][obj]['shape']=='box' else o
             if completed is None:return unknown('region_object_extent_not_established')
             lower=np.minimum(np.array(completed['surface_q02_xyz'])[:2],np.array(o.get('surface_min_xyz',lo))[:2])
             upper=np.maximum(np.array(completed['surface_q98_xyz'])[:2],np.array(o.get('surface_max_xyz',hi))[:2])

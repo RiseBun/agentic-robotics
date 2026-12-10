@@ -1,5 +1,6 @@
 """Same-capture, calibrated RGB-D surface fusion. No simulator state is accepted."""
 import numpy as np
+import os
 from .tabletop_sensors import geometry,project
 
 
@@ -54,6 +55,9 @@ def measure_object(packet,ident,identities,prior=None,reference=None,movable=Tru
         if not movable:mask=fixed_reference_mask(camera,mask,reference)
         result=geometry(camera,mask)
         if result['status']!='available':continue
+        if os.environ.get('TABLETOP_EDGE_SUPPORT','0')=='1' and reference:
+            from .tabletop_edge_support import estimate_region
+            result['edge_region']=estimate_region(camera,mask,result,reference,name)
         points,_=project(camera,mask);views.append(dict(name=name,camera=camera,mask=mask,geometry=result,points=points))
     if not views:return dict(status='unknown',reason='no_current_camera_geometry')
     for index,a in enumerate(views):
@@ -74,6 +78,8 @@ def measure_object(packet,ident,identities,prior=None,reference=None,movable=Tru
         surface_span_xyz=(hi-lo).tolist(),point_count=len(points),scope='calibrated_current_visible_surface_union_only',
         captured_at=packet['captured_at'],identity_observed_at=identities[ident]['identity_observed_at'],
         source='sam3_identity_current_multiview_rgbd_tracking',
+        edge_support_regions=[v['geometry']['edge_region'] for v in views if v['geometry'].get('edge_region',{}).get('status')=='available'],
+        edge_support_diagnostics=[dict(camera=v['name'],status=v['geometry']['edge_region']['status'],reason=v['geometry']['edge_region'].get('reason')) for v in views if 'edge_region' in v['geometry']],
         view_geometry={v['name']:{k:x for k,x in v['geometry'].items() if k in ['surface_q02_xyz','surface_q98_xyz','point_count']} for v in views},
         mask=primary['mask'])
 

@@ -14,7 +14,7 @@ class TabletopEpisode(Episode):
     def validate_goal(self,goal):return validate_goal(goal,public_catalog())
     def validate_skill(self,skill):return validate_skill(skill,public_catalog())
     def compile_skill(self,skill,system,snapshot):return compile_skill(skill,public_catalog())
-    def skill_definition(self,name):return SKILLS[name]
+    def skill_definition(self,name):return enabled_skills()[name]
     def make_robot_system(self):return TabletopSystem(self.id)
     def evidence_goals(self):return [self.goal]
 

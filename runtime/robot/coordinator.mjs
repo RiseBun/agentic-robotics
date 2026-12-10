@@ -392,9 +392,17 @@ export class RobotCoordinator {
       }
       if (decision.decision === 'propose_plan') {
         if (this.task !== 'tabletop') throw new Error('Dynamic plans require tabletop mode');
-        const result = await this.control(() => { this.assertCurrent(epoch); return this.client.request(`/episodes/${this.state.episode.id}/plan`, {
-          request_id:crypto.randomUUID(), revision:decision.dependency_revision, plan:decision.plan }); });
-        this.assertCurrent(epoch); await this.record('plan_feedback', { result }); continue;
+        try {
+          const result = await this.control(() => { this.assertCurrent(epoch); return this.client.request(`/episodes/${this.state.episode.id}/plan`, {
+            request_id:crypto.randomUUID(), revision:decision.dependency_revision, plan:decision.plan }); });
+          this.assertCurrent(epoch); this.modelProtocolError = null; await this.record('plan_feedback', { result }); continue;
+        } catch (error) {
+          if (error?.name === 'AbortError' || ![400, 409].includes(error?.status) || ['STALE_REVISION', 'HOLD_PENDING', 'AWAITING_USER'].includes(error?.code)) throw error;
+          this.assertCurrent(epoch);
+          this.modelProtocolError = `Plan rejected by Runtime (use valid alphanumeric node IDs starting with a letter and valid coordinates): ${error.message}`;
+          await this.record('plan_rejected', { error: error.message });
+          continue;
+        }
       }
       const facts = recoveryFacts(this.state.episode, this.state.observation);
       const progress = this.recoveryEnabled && this.task !== 'tabletop' ? recoveryContext(this.state.recovery, this.state.episode, this.state.observation) : null;
@@ -443,10 +451,20 @@ export class RobotCoordinator {
         : { subgoal: decision.subgoal || '', code: decision.code,
             ...(decision.task_ref !== undefined ? { task_ref: decision.task_ref } : {}),
             ...(decision.contract !== undefined ? { contract: decision.contract } : {}) };
-      const result = await this.control(() => { this.assertCurrent(epoch); return this.client.request(`/episodes/${this.state.episode.id}/${endpoint}`, {
-        request_id: crypto.randomUUID(), revision: decision.dependency_revision,
-        ...command
-      }); });
+      let result;
+      try {
+        result = await this.control(() => { this.assertCurrent(epoch); return this.client.request(`/episodes/${this.state.episode.id}/${endpoint}`, {
+          request_id: crypto.randomUUID(), revision: decision.dependency_revision,
+          ...command
+        }); });
+      } catch (error) {
+        if (this.task !== 'tabletop' || decision.decision !== 'run_skill' || error?.name === 'AbortError' || ![400, 409].includes(error?.status)
+            || ['STALE_REVISION', 'STALE_DEPENDENCIES', 'HOLD_PENDING', 'AWAITING_USER', 'RECOVERY_BLOCKED'].includes(error?.code)) throw error;
+        this.assertCurrent(epoch);
+        this.modelProtocolError = `Skill dispatch rejected by Runtime (copy node.arguments verbatim): ${error.message}`;
+        await this.record('skill_dispatch_rejected', { error: error.message });
+        continue;
+      }
       // If input arrived in-flight, cancellation must include this just-admitted segment.
       if (epoch !== this.epoch) return;
       this.state.status = 'executing';

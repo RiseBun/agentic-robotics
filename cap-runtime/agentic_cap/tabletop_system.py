@@ -37,9 +37,10 @@ class TabletopSystem:
                     c=dict(predicate='on',object=obj,support=support);conditions[fact_key(c)]=c
         for region in self.catalog['regions']:
             conditions['region:'+region]=dict(predicate='region',region=region)
+        specs=enabled_skills()
         for node in self.plan['nodes']:
             name=node['skill']['name'];args=node['skill']['arguments']
-            for k in SKILLS[name]['requires']+SKILLS[name]['ensures']:
+            for k in specs[name]['requires']+specs[name]['ensures']:
                 key=k.format(**args);conditions[key]=condition_from_key(key)
         for key,c in conditions.items():
             try:result=copy.deepcopy(verify({'all':[c]},snapshot))
@@ -58,10 +59,11 @@ class TabletopSystem:
             if any(s.get('node_verification',{}).get('status')=='verified' for s in attempts):completed.add(n['id'])
         for n in self.plan['nodes']:
             name=n['skill']['name'];args=n['skill']['arguments']
-            required=[dict(fact=k.format(**args),expected='verified') for k in SKILLS[name]['requires']]
-            effects=[dict(fact=k.format(**args),expected='verified') for k in SKILLS[name]['ensures']]
-            observed=all(facts[c['fact']]['status']==c['expected'] for c in effects)
-            if name=='inspect_object':observed=False  # An explicit acquisition must produce a new result.
+            spec=specs[name]
+            required=[dict(fact=k.format(**args),expected='verified') for k in spec['requires']]
+            effects=[dict(fact=k.format(**args),expected='verified') for k in spec['ensures']]
+            observed=bool(effects) and all(facts[c['fact']]['status']==c['expected'] for c in effects)
+            if name=='inspect_object' or spec.get('kind')=='primitive':observed=False  # Explicit execution/acquisition must run.
             deps=all(d in completed for d in n['depends_on'])
             ready=fresh and deps and all(facts[c['fact']]['status']==c['expected'] for c in required)
             state='completed' if n['id'] in completed else 'satisfied' if observed else 'ready' if ready else 'blocked'

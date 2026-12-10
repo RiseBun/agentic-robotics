@@ -71,3 +71,6 @@ research/**/frozen-source*/
 research/**/*.final-source
 research/**/*.v1-source
 research/**/*.physical-trial-source
+
+# Isolated Thor local vLLM environment
+/.venv-vllm/

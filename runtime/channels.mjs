@@ -50,6 +50,25 @@ export const BUILTIN_CHANNELS = [
       { id: "gpt-5.6-luna", name: "GPT-5.6 Luna" },
     ],
   },
+  {
+    id: "local-qwen",
+    label: "本机 Qwen3.8 (Thor vLLM)",
+    adapter: "pi-ai",
+    provider: "local-qwen",
+    api: "openai-completions",
+    apiKeyEnv: "LOCAL_QWEN_API_KEY",
+    baseURL: "http://127.0.0.1:8000/v1",
+    endpointEditable: true,
+    localLoopback: true,
+    reasoning: true,
+    defaultReasoningEffort: "off",
+    defaultModel: "Qwen/Qwen3.8-27B-FP8",
+    models: [
+      { id: "Qwen/Qwen3.8-27B-FP8", name: "Qwen3.8-27B-FP8 (Thor 推荐)", reasoning: true },
+      { id: "Qwen/Qwen3.8-27B", name: "Qwen3.8-27B (BF16)", reasoning: true },
+      { id: "Fast-RUA-27B-RL", name: "Fast-RUA-27B-RL (Qwen3.8-27B)", reasoning: true },
+    ],
+  },
 ];
 
 export const BUILTIN_IDS = BUILTIN_CHANNELS.map((channel) => channel.id);
@@ -177,6 +196,7 @@ export function materializeChannel(id, stored = {}) {
       : stored.apiKeyEnv || envNameFor(id),
     baseURL,
     endpointEditable: builtin ? Boolean(presetValues.endpointEditable) : true,
+    localLoopback: Boolean(presetValues.localLoopback),
     builtin,
     reasoning,
     reasoningEfforts: reasoning ? [...REASONING_EFFORTS] : [],
@@ -199,6 +219,7 @@ export function publicChannel(channel) {
     api: channel.api,
     baseURL: channel.baseURL,
     endpointEditable: channel.endpointEditable,
+    localLoopback: Boolean(channel.localLoopback),
     builtin: channel.builtin,
     reasoning: channel.reasoning,
     reasoningEfforts: channel.reasoningEfforts,

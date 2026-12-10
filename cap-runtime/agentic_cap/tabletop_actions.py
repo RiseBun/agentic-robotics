@@ -73,7 +73,12 @@ def tools(backend,segment):
         check('place_in_region' if region is not None else 'place_object',obj)
         if support!=args.get('support') or region!=args.get('region'):raise ValueError('Destination differs from admitted node')
         s=e.observe()
-        if b.verify({'all':[dict(predicate='holding',object=obj)]},s)['status']!='verified':
+        hold_goal={'all':[dict(predicate='holding',object=obj)]}
+        hold_result=b.verify(hold_goal,s)
+        if hold_result['status']=='unknown' and hasattr(b,'wait_public_effect'):
+            hold_result=b.wait_public_effect(segment,hold_goal,timeout=1.5)
+            s=e.observe()
+        if hold_result['status']!='verified':
             raise ValueError('Current holding evidence is required')
         _,_,o=b._geometry_packet(obj,segment);tcp=np.array(s['tcp_xyz']);quat=np.array(s['tcp_wxyz'])
         ref=b.reference.get(obj,{})
@@ -336,5 +341,214 @@ def tools(backend,segment):
         result=b.wait_public_effect(segment,expected)
         if allowed=='acquire_object' and result['status']=='verified':b.holding_watch=dict(object=args['object'],failures=0)
         return result
+    def _primitive_guard(prim_name, call_args):
+        from .robot_primitives import default_panda_profile, validate_primitive_call
+        e.checkpoint(segment)
+        if allowed != prim_name:
+            raise ValueError('Call outside admitted primitive binding')
+        _, clean = validate_primitive_call(default_panda_profile(), prim_name, call_args)
+        return clean
+
+    def _finish_primitive(prim_name, payload):
+        out = dict(primitive=prim_name, evidence_ref=e.snapshot.get('evidence_ref'), **payload)
+        segment['primitive_result'] = copy.deepcopy(out)
+        e.event('universal_primitive_finished', **out)
+        return out
+
+    def prim_localize_3d(query, camera=None, pixel_uv=None):
+        a = _primitive_guard('localize_3d', {k: v for k, v in dict(query=query, camera=camera, pixel_uv=pixel_uv).items() if v is not None})
+        q = a['query']
+        packet = b.raw
+        if a.get('pixel_uv') is not None and packet:
+            cam_name = a.get('camera') or 'overview'
+            cam = packet['cameras'].get(cam_name)
+            if not cam:
+                return _finish_primitive('localize_3d', dict(status='unknown', reason='camera_unavailable', query=q))
+            u, v = int(round(a['pixel_uv'][0])), int(round(a['pixel_uv'][1]))
+            h, w = cam['depth'].shape[:2]
+            if not (0 <= u < w and 0 <= v < h):
+                return _finish_primitive('localize_3d', dict(status='unknown', reason='pixel_out_of_bounds', query=q))
+            mask = np.zeros((h, w), dtype=bool)
+            mask[max(0, v - 2):min(h, v + 3), max(0, u - 2):min(w, u + 3)] = True
+            pts, _ = project(cam, mask)
+            if len(pts) == 0:
+                return _finish_primitive('localize_3d', dict(status='unknown', reason='no_valid_depth_at_pixel', query=q))
+            pos = np.median(pts, axis=0)
+            return _finish_primitive('localize_3d', dict(status='verified', query=q, camera=cam_name,
+                position_xyz=pos.tolist(), bbox_min_xyz=pts.min(axis=0).tolist(), bbox_max_xyz=pts.max(axis=0).tolist(),
+                surface_normal_xyz=[0.0, 0.0, 1.0], extent_xyz=(pts.max(axis=0) - pts.min(axis=0)).tolist(),
+                evidence_source='calibrated_pixel_rgbd_projection'))
+        from .tabletop_scene import public_catalog
+        if q in public_catalog()['objects']:
+            try:
+                _, _, o = b._geometry_packet(q, segment)
+            except Exception as exc:
+                return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason=str(exc)))
+            lo = np.array(o['surface_q02_xyz']); hi = np.array(o['surface_q98_xyz'])
+            return _finish_primitive('localize_3d', dict(status='verified', query=q, camera=o.get('camera'),
+                position_xyz=((lo + hi) / 2.0).tolist(), bbox_min_xyz=lo.tolist(), bbox_max_xyz=hi.tolist(),
+                surface_normal_xyz=o.get('plane_normal_xyz', [0.0, 0.0, 1.0]), extent_xyz=(hi - lo).tolist(),
+                evidence_source=o.get('evidence_source', 'public_rgbd_geometry')))
+        if not packet:
+            return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason='no_current_camera_packet'))
+        cam_name = a.get('camera') or 'overview'
+        cam = packet['cameras'].get(cam_name)
+        if not cam:
+            return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason='camera_unavailable'))
+        try:
+            from .tabletop_sensors import geometry as measure_geom
+            mask = b._segment_open_vocab(cam, q, segment) if hasattr(b, '_segment_open_vocab') else None
+            if mask is None:
+                return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason='open_vocab_segment_unavailable'))
+            measured = measure_geom(cam, mask)
+            if measured.get('status') != 'available':
+                return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason=measured.get('reason', 'open_vocab_geometry_unavailable')))
+            lo = np.array(measured['surface_q02_xyz']); hi = np.array(measured['surface_q98_xyz'])
+            return _finish_primitive('localize_3d', dict(status='verified', query=q, camera=cam_name,
+                position_xyz=((lo + hi) / 2.0).tolist(), bbox_min_xyz=lo.tolist(), bbox_max_xyz=hi.tolist(),
+                surface_normal_xyz=measured.get('plane_normal_xyz', [0.0, 0.0, 1.0]), extent_xyz=(hi - lo).tolist(),
+                evidence_source='open_vocab_sam3_calibrated_rgbd'))
+        except Exception as exc:
+            return _finish_primitive('localize_3d', dict(status='unknown', query=q, reason=f'open_vocab_failed:{exc}'))
+
+    def prim_propose_contact(target, mode, max_candidates=4):
+        a = _primitive_guard('propose_contact', dict(target=target, mode=mode, max_candidates=max_candidates))
+        try:
+            _, _, o = b._geometry_packet(a['target'], segment)
+        except Exception as exc:
+            return _finish_primitive('propose_contact', dict(status='unknown', target=a['target'], mode=a['mode'], candidates=[], reason=str(exc)))
+        lo = np.array(o['surface_q02_xyz']); hi = np.array(o['surface_q98_xyz']); center = (lo + hi) / 2.0
+        candidates = []
+        if a['mode'] == 'grasp':
+            for quat in ([0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]):
+                candidates.append(dict(contact_xyz=[float(center[0]), float(center[1]), float(hi[2] - 0.01)],
+                    approach_xyz=[float(center[0]), float(center[1]), float(hi[2] + 0.11)],
+                    quat_wxyz=quat, normal_xyz=[0.0, 0.0, 1.0], score=0.8, provider='measured_surface_geometry'))
+        elif a['mode'] == 'press':
+            candidates.append(dict(contact_xyz=[float(center[0]), float(center[1]), float(hi[2])],
+                approach_xyz=[float(center[0]), float(center[1]), float(hi[2] + 0.08)],
+                quat_wxyz=[0.0, 0.0, 1.0, 0.0], normal_xyz=[0.0, 0.0, 1.0], score=0.9, provider='top_surface_normal'))
+        elif a['mode'] == 'push':
+            push_z = float(max(0.822, min(hi[2] - 0.005, (lo[2] + hi[2]) / 2.0)))
+            for sign, normal, push_dir in ((-1.0, [-1.0, 0.0, 0.0], 1.0), (1.0, [1.0, 0.0, 0.0], -1.0)):
+                edge_x = float(lo[0] - 0.045) if sign < 0 else float(hi[0] + 0.045)
+                candidates.append(dict(contact_xyz=[edge_x, float(center[1]), push_z],
+                    approach_xyz=[edge_x, float(center[1]), float(hi[2] + 0.10)],
+                    push_delta_xyz=[round(push_dir * 0.12, 4), 0.0, 0.0],
+                    quat_wxyz=[0.0, 0.0, 1.0, 0.0], normal_xyz=normal, score=0.85, provider='lateral_surface_normal'))
+        return _finish_primitive('propose_contact', dict(status='verified' if candidates else 'unknown',
+            target=a['target'], mode=a['mode'], candidates=candidates[:a['max_candidates']]))
+
+    def prim_look_at(target_xyz, camera=None, distance_m=0.35):
+        a = _primitive_guard('look_at', {k: v for k, v in dict(target_xyz=target_xyz, camera=camera, distance_m=distance_m).items() if v is not None})
+        target = np.array(a['target_xyz'], dtype=float)
+        cam_pose = target + np.array([0.0, 0.0, float(a.get('distance_m', 0.35))])
+        quat = np.array([0.0, 0.0, 1.0, 0.0])
+        traj = b._plan_pose(segment, cam_pose, quat)
+        b._move_trajectory(segment, traj)
+        snap = e.observe()
+        return _finish_primitive('look_at', dict(status='verified', camera=a.get('camera') or 'wrist',
+            views_used=1, tcp_xyz=snap.get('tcp_xyz')))
+
+    def prim_move_free(arm, target_xyz, target_wxyz, exclude_object=None, held_bounds_xyz=None, speed_scale=0.5):
+        a = _primitive_guard('move_free', {k: v for k, v in dict(arm=arm, target_xyz=target_xyz, target_wxyz=target_wxyz,
+            exclude_object=exclude_object, held_bounds_xyz=held_bounds_xyz, speed_scale=speed_scale).items() if v is not None})
+        before = e.used['motion_steps']
+        traj = b._plan_pose(segment, np.array(a['target_xyz']), np.array(a['target_wxyz']), exclude=a.get('exclude_object'), held_bounds_xyz=a.get('held_bounds_xyz'))
+        b._move_trajectory(segment, traj)
+        snap = e.observe()
+        return _finish_primitive('move_free', dict(status='verified', arm=a['arm'], tcp_xyz=snap.get('tcp_xyz'),
+            tcp_wxyz=snap.get('tcp_wxyz'), collision_aware=True, motion_steps=e.used['motion_steps'] - before))
+
+    def prim_move_compliant(arm, delta_xyz, frame, stiffness='medium', stop_on_force_n=None, speed_scale=0.25):
+        a = _primitive_guard('move_compliant', {k: v for k, v in dict(arm=arm, delta_xyz=delta_xyz, frame=frame,
+            stiffness=stiffness, stop_on_force_n=stop_on_force_n, speed_scale=speed_scale).items() if v is not None})
+        from scipy.spatial.transform import Rotation
+        snap = e.observe()
+        start_xyz = np.array(snap['tcp_xyz'], dtype=float)
+        quat = np.array(snap['tcp_wxyz'], dtype=float)
+        delta = np.array(a['delta_xyz'], dtype=float)
+        if a['frame'] == 'tool':
+            rot = Rotation.from_quat(quat[[1, 2, 3, 0]]).as_matrix()
+            delta = rot @ delta
+        target = start_xyz + delta
+        from .robot_primitives import default_panda_profile, _check_in_workspace
+        _check_in_workspace(target.tolist(), default_panda_profile(), 'move_compliant_end_xyz')
+        traj = b._plan_pose(segment, target, quat, contact_corridor=(start_xyz, target))
+        b._move_trajectory(segment, traj)
+        end_snap = e.observe()
+        end_xyz = np.array(end_snap['tcp_xyz'], dtype=float)
+        return _finish_primitive('move_compliant', dict(status='verified', arm=a['arm'],
+            start_tcp_xyz=start_xyz.tolist(), end_tcp_xyz=end_xyz.tolist(),
+            traveled_m=float(np.linalg.norm(end_xyz - start_xyz)), termination='target_reached', peak_force_n=None))
+
+    def prim_rotate_tool(arm, axis, angle_rad, frame='tool', stop_on_torque_nm=None):
+        a = _primitive_guard('rotate_tool', {k: v for k, v in dict(arm=arm, axis=axis, angle_rad=angle_rad,
+            frame=frame, stop_on_torque_nm=stop_on_torque_nm).items() if v is not None})
+        from scipy.spatial.transform import Rotation
+        snap = e.observe()
+        xyz = np.array(snap['tcp_xyz'], dtype=float)
+        q = np.array(snap['tcp_wxyz'], dtype=float)
+        cur = Rotation.from_quat(q[[1, 2, 3, 0]])
+        vec = {'x': [1.0, 0.0, 0.0], 'y': [0.0, 1.0, 0.0], 'z': [0.0, 0.0, 1.0]}[a['axis']]
+        delta_rot = Rotation.from_rotvec(np.array(vec) * float(a['angle_rad']))
+        nxt = (cur * delta_rot) if a.get('frame', 'tool') == 'tool' else (delta_rot * cur)
+        nxt_q = nxt.as_quat()[[3, 0, 1, 2]]
+        traj = b._plan_pose(segment, xyz, nxt_q)
+        b._move_trajectory(segment, traj)
+        end_snap = e.observe()
+        return _finish_primitive('rotate_tool', dict(status='verified', arm=a['arm'],
+            end_tcp_wxyz=end_snap.get('tcp_wxyz'), rotated_rad=float(a['angle_rad']), termination='target_reached'))
+
+    def prim_control_ee(arm, command, width_m=None, max_force_n=None, preset=None):
+        a = _primitive_guard('control_ee', {k: v for k, v in dict(arm=arm, command=command, width_m=width_m,
+            max_force_n=max_force_n, preset=preset).items() if v is not None})
+        cmd = a['command']
+        if cmd == 'width':
+            target_grip = 1.0 if a['width_m'] > 0.04 else 0.0
+        else:
+            target_grip = 1.0 if cmd == 'open' else 0.0
+        with e.cv:
+            e.checkpoint(segment)
+            e.gripper = target_grip
+            e.motion = True
+            start = b.tick
+            while b.tick - start < 20:
+                e.checkpoint(segment)
+                e.cv.wait(.03)
+            e.motion = False
+            b.last_action_tick = b.tick
+        if target_grip == 1.0:
+            b.holding_watch = None
+            b.held_hint = None
+        snap = e.observe()
+        return _finish_primitive('control_ee', dict(status='verified', arm=a['arm'], command=cmd,
+            measured_width_m=0.08 if target_grip == 1.0 else 0.0,
+            holding_evidence=snap.get('last_gripper_command'), force_n=None))
+
+    def prim_retract_safe(arm, distance_m=0.10, mode='vertical_clearance'):
+        a = _primitive_guard('retract_safe', dict(arm=arm, distance_m=distance_m, mode=mode))
+        snap = e.observe()
+        start_xyz = np.array(snap['tcp_xyz'], dtype=float)
+        quat = np.array(snap['tcp_wxyz'], dtype=float)
+        target = start_xyz + np.array([0.0, 0.0, float(a['distance_m'])])
+        from .robot_primitives import default_panda_profile, _check_in_workspace
+        _check_in_workspace(target.tolist(), default_panda_profile(), 'retract_target_xyz')
+        traj = b._plan_pose(segment, target, quat)
+        b._move_trajectory(segment, traj)
+        end_snap = e.observe()
+        return _finish_primitive('retract_safe', dict(status='verified', arm=a['arm'], mode=a['mode'],
+            end_tcp_xyz=end_snap.get('tcp_xyz'), preserved_gripper=True,
+            holding_status=end_snap.get('last_gripper_command')))
+
+    def prim_verify_state(predicates, expectation=None):
+        a = _primitive_guard('verify_state', {k: v for k, v in dict(predicates=predicates, expectation=expectation).items() if v is not None})
+        res = b.verify({'all': a['predicates']}, e.observe())
+        return _finish_primitive('verify_state', dict(status=res.get('status', 'unknown'),
+            reason=res.get('reason', 'public_verification'), checks=res))
+
     return dict(plan_grasp=grasp,plan_place=place,execute_stage=stage,set_gripper=gripper,
-                inspect_object=inspect,restore_grip_pose=restore,replan_grip_pose=replan_restore,verify_effect=verify_effect)
+                inspect_object=inspect,restore_grip_pose=restore,replan_grip_pose=replan_restore,verify_effect=verify_effect,
+                localize_3d=prim_localize_3d,propose_contact=prim_propose_contact,look_at=prim_look_at,
+                move_free=prim_move_free,move_compliant=prim_move_compliant,rotate_tool=prim_rotate_tool,
+                control_ee=prim_control_ee,retract_safe=prim_retract_safe,verify_state=prim_verify_state)

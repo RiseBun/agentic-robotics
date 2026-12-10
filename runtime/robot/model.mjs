@@ -1,4 +1,4 @@
-import { TABLETOP_SYSTEM, parseTabletopDecision } from './tabletop-model.mjs';
+import { TABLETOP_SYSTEM, tabletopPromptForContext, parseTabletopDecision, stripReasoningTags } from './tabletop-model.mjs';
 import { resolveModelTransport } from '../model-providers/registry.mjs';
 import { responsesRequest, responsesResult } from '../model-providers/openai-responses.mjs';
 
@@ -196,7 +196,7 @@ Gripper release may undo a holding goal. Never claim success from code completio
 Never repeat failed commands without changing the plan based on evidence.`;
 
 export function promptForContext(context = {}) {
-  if (context.scenario === "tabletop" || context.robot_system?.contract_version === 2) return TABLETOP_SYSTEM + (context.execution_policy === 'direct_cap'
+  if (context.scenario === "tabletop" || context.robot_system?.contract_version === 2) return tabletopPromptForContext(context) + (context.execution_policy === 'direct_cap'
     ? '\nEvaluation mode direct_cap: do not propose_plan or run_skill. Choose one operation {name:registered_skill,arguments} and return run_code with operation and Python code. Omit task_ref; Runtime binds the single operation using the same registered prerequisites, effects, cancellation and verifier. No task graph or experience library is provided.' : '');
   const capabilities = context.latest_observation?.capabilities || [];
   // Keep the baseline policy identical except for the candidate-only skill
@@ -295,9 +295,95 @@ export function modelInput(context, images) {
       scope: 'No API ran in this segment. Repair code only; fresh physical evidence and Runtime checks remain mandatory at execution.' } };
 }
 
+export function compactModelContext(context) {
+  if (!context || typeof context !== 'object') return context;
+  const out = { ...context };
+  if (out.system_description && typeof out.system_description === 'object') {
+    const sd = out.system_description;
+    const compactDesc = {
+      schema: sd.schema,
+      robot: sd.robot ? { id: sd.robot.id, arms: sd.robot.arms, gripper: sd.robot.gripper, frame: sd.robot.frame } : undefined,
+      supported_predicates: sd.supported_predicates,
+      catalog: sd.catalog,
+    };
+    if (sd.capabilities && typeof sd.capabilities === 'object') {
+      compactDesc.capabilities = {
+        arms: sd.capabilities.arms,
+        force_sensing: sd.capabilities.force_sensing,
+        active_camera: sd.capabilities.active_camera,
+        workspace_bounds_m: sd.capabilities.workspace_bounds_m,
+        limits: sd.capabilities.limits,
+      };
+    }
+    if (sd.primitives && typeof sd.primitives === 'object') {
+      compactDesc.primitives = Object.fromEntries(
+        Object.entries(sd.primitives).map(([name, spec]) => [
+          name,
+          {
+            params: spec?.parameters || [],
+            optional: spec?.optional_parameters || [],
+            ...(spec?.modes ? { modes: spec.modes } : {}),
+          },
+        ]),
+      );
+    }
+    out.system_description = compactDesc;
+  }
+  if (out.latest_observation && typeof out.latest_observation === 'object') {
+    const { system, catalog, sensors, coordinate_convention, ...obsRest } = out.latest_observation;
+    out.latest_observation = obsRest;
+  }
+  if (out.robot_system && typeof out.robot_system === 'object') {
+    const rs = { ...out.robot_system };
+    if (out.system_description && rs.description) delete rs.description;
+    if (Array.isArray(rs.skills)) {
+      rs.skills = rs.skills.map((s) => ({
+        name: s.name,
+        parameters: s.parameters,
+        ...(s.optional_parameters && Object.keys(s.optional_parameters).length ? { optional: s.optional_parameters } : {}),
+        ...(s.kind ? { kind: s.kind } : {}),
+      }));
+    }
+    if (rs.world && typeof rs.world === 'object' && rs.world.facts && typeof rs.world.facts === 'object') {
+      const compactFacts = {};
+      for (const [key, entry] of Object.entries(rs.world.facts)) {
+        if (!entry || typeof entry !== 'object') {
+          compactFacts[key] = entry;
+          continue;
+        }
+        if (key === 'goal' || entry.status !== 'verified') {
+          compactFacts[key] = entry.result?.reason
+            ? { status: entry.status, reason: entry.result.reason }
+            : entry.status;
+        } else {
+          compactFacts[key] = 'verified';
+        }
+      }
+      rs.world = { ...rs.world, facts: compactFacts };
+    }
+    out.robot_system = rs;
+  }
+  if (Array.isArray(out.recent_attempts)) {
+    out.recent_attempts = out.recent_attempts.slice(-4).map((seg) => {
+      if (!seg || typeof seg !== 'object') return seg;
+      return {
+        id: seg.id,
+        execution: seg.execution,
+        skill: seg.skill || undefined,
+        code: typeof seg.code === 'string' && seg.code.length > 1200 ? seg.code.slice(0, 1200) + '...[truncated]' : seg.code,
+        error: seg.error || undefined,
+        feedback: seg.feedback ? { category: seg.feedback.category, message: seg.feedback.message } : undefined,
+        node_verification: seg.node_verification ? { status: seg.node_verification.status, reason: seg.node_verification.reason } : undefined,
+        primitive_result: seg.primitive_result || undefined,
+      };
+    });
+  }
+  return out;
+}
+
 export function parseDecision(text, context = {}) {
   if (context.scenario === "tabletop" || context.robot_system?.contract_version === 2) return parseTabletopDecision(text, context);
-  const value = JSON.parse(text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+  const value = JSON.parse(stripReasoningTags(text));
   if (!value || !['observe', 'run_code', 'run_skill', 'ask_user', 'finish'].includes(value.decision)) throw new Error('模型未返回有效的机器人决策');
   if (value.decision === 'run_skill') {
     if (!/^[a-f0-9]{64}$/.test(value.state_id || '') || !/^\d+:(acquire|clear_acquire|support|place|verify|recover|reorient)$/.test(value.task_node || '')
@@ -346,9 +432,11 @@ export function modelHTTPError(response, now=Date.now()) {
 
 export async function requestDecision(channel, context, images, signal, record, fetcher = fetch) {
   const transport = resolveModelTransport(channel);
-  if (!transport.model || !transport.apiKey) throw new Error('请先配置模型名称与密钥');
+  if (!transport.model || (!transport.apiKey && !transport.isLoopback)) throw new Error('请先配置模型名称与密钥');
   const input = modelInput(context, images);
-  const content = [{ type: 'text', text: JSON.stringify(input.context) }, ...input.images.map(url => ({ type: 'image_url', image_url: { url } }))];
+  const shouldCompact = transport.isLoopback || process.env.EMBUDDIES_COMPACT_CONTEXT === '1';
+  const payloadContext = shouldCompact ? compactModelContext(input.context) : input.context;
+  const content = [{ type: 'text', text: JSON.stringify(payloadContext) }, ...input.images.map(url => ({ type: 'image_url', image_url: { url } }))];
   const system = input.system;
   const messages = [{ role: 'system', content: system }, { role: 'user', content }];
   let body, headers = { 'Content-Type': 'application/json' };
@@ -362,8 +450,11 @@ export async function requestDecision(channel, context, images, signal, record, 
     headers['anthropic-version'] = '2023-06-01';
   } else {
     body = { model: transport.model, messages, stream: false, response_format: { type: 'json_object' } };
+    if (/qwen|fast-rua/i.test(transport.model)) {
+      body.chat_template_kwargs = { enable_thinking: transport.reasoningEffort !== 'off' };
+    }
   }
-  if (transport.protocol !== 'anthropic') headers.Authorization = `Bearer ${transport.apiKey}`;
+  if (transport.protocol !== 'anthropic' && transport.apiKey) headers.Authorization = `Bearer ${transport.apiKey}`;
   await record('model_request', { protocol: transport.protocol, model: transport.model,
     request_scope: input.repair ? 'preflight_code_repair' : 'task_decision', body });
   const started = Date.now();

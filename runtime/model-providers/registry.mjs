@@ -11,11 +11,22 @@ export function resolveModelTransport(channel = {}) {
   if (!transport) throw new Error(`不支持的模型传输协议：${key}`);
   const baseURL = String(channel.baseURL || "").replace(/\/$/, "");
   if (!baseURL) throw new Error("模型渠道缺少接口地址");
+  let isLoopback = false;
+  try {
+    const parsed = new URL(baseURL);
+    isLoopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(
+      parsed.hostname.toLowerCase(),
+    );
+  } catch {
+    isLoopback = false;
+  }
   return {
     ...transport,
     endpoint: `${baseURL}${transport.path}`,
     apiKey: channel.apiKey || "",
     model: channel.model || "",
+    reasoningEffort: channel.reasoningEffort || "off",
+    isLoopback,
   };
 }
 

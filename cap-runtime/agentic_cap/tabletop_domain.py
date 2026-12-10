@@ -33,8 +33,16 @@ SKILLS = {
 }
 
 
-def enabled_skills():
-    return {k:v for k,v in SKILLS.items() if k!='replan_grip_pose' or os.environ.get('TABLETOP_REPLANNED_RETREAT','0')=='1'}
+def universal_primitives_enabled():
+    return os.environ.get('TABLETOP_UNIVERSAL_PRIMITIVES','0')=='1'
+
+
+def enabled_skills(profile=None):
+    result={k:v for k,v in SKILLS.items() if k!='replan_grip_pose' or os.environ.get('TABLETOP_REPLANNED_RETREAT','0')=='1'}
+    if universal_primitives_enabled():
+        from .robot_primitives import enabled_primitives
+        result.update(enabled_primitives(profile))
+    return result
 
 
 def digest(value):
@@ -44,6 +52,20 @@ def digest(value):
 def validate_condition(condition, catalog, *, internal=False):
     if not isinstance(condition,dict): raise ValueError('Condition must be an object')
     predicate=condition.get('predicate')
+    if predicate=='moved' and (universal_primitives_enabled() or internal):
+        extra=set(condition)-{'predicate','object','min_distance_m'}
+        if extra or 'object' not in condition:
+            raise ValueError('Unsupported predicate or condition fields')
+        name=condition['object']
+        if not isinstance(name,str) or name not in catalog['objects']: raise ValueError('Unknown object')
+        if not catalog['objects'][name].get('movable',False): raise ValueError('Object is not movable')
+        out=copy.deepcopy(condition)
+        if 'min_distance_m' in out:
+            d=out['min_distance_m']
+            if not isinstance(d,(int,float)) or isinstance(d,bool) or not 0.01<=float(d)<=0.50:
+                raise ValueError('moved.min_distance_m must be in [0.01, 0.50]')
+            out['min_distance_m']=float(d)
+        return out
     fields=PREDICATES.get(predicate)
     if internal and predicate in {'visible','geometry','accessible','recorded_descent','recorded_retreat_target','restored_pose','support_geometry'}: fields={'object'}
     if fields is None or set(condition)!={'predicate'}|fields:
@@ -89,15 +111,22 @@ def fact_key(condition):
 
 def condition_from_key(key):
     parts=key.split(':');p=parts[0]
-    fields={'holding':['object'],'on':['object','support'],'in_region':['object','region'],
+    fields={'holding':['object'],'on':['object','support'],'in_region':['object','region'],'moved':['object'],
             'empty_gripper':[],'visible':['object'],'geometry':['object'],'accessible':['object'],'recorded_descent':['object'],'recorded_retreat_target':['object'],'restored_pose':['object'],'support_geometry':['object'],'region':['region']}[p]
     return dict(predicate=p,**dict(zip(fields,parts[1:])))
 
 
-def validate_skill(skill,catalog):
-    if not isinstance(skill,dict) or set(skill)!={'name','arguments'} or skill['name'] not in enabled_skills():
+def validate_skill(skill,catalog,profile=None):
+    if not isinstance(skill,dict) or set(skill)!={'name','arguments'}:
         raise ValueError('Unknown registered tabletop skill')
-    name=skill['name'];args=skill['arguments'];spec=SKILLS[name]
+    name=skill['name'];args=skill['arguments']
+    if universal_primitives_enabled():
+        from .robot_primitives import PRIMITIVE_SPECS,validate_primitive_call
+        if name in PRIMITIVE_SPECS:
+            return validate_primitive_call(profile,name,args)
+    if name not in enabled_skills(profile):
+        raise ValueError('Unknown registered tabletop skill')
+    spec=SKILLS[name]
     optional=spec.get('optional_parameters',{})
     if not isinstance(args,dict) or not set(spec['parameters'])<=set(args) or set(args)-set(spec['parameters'])-set(optional):raise ValueError('Invalid skill parameters')
     args=copy.deepcopy(args)
@@ -116,7 +145,8 @@ def validate_skill(skill,catalog):
 
 
 def effects_for(name,args):
-    return [{k:(v.format(**args) if isinstance(v,str) else v) for k,v in c.items()} for c in SKILLS[name]['effects']]
+    spec=enabled_skills().get(name) or SKILLS.get(name)
+    return [{k:(v.format(**args) if isinstance(v,str) else v) for k,v in c.items()} for c in spec['effects']]
 
 
 def validate_plan(plan,catalog):
@@ -146,8 +176,13 @@ def validate_plan(plan,catalog):
     return {'nodes':result}
 
 
-def compile_skill(skill,catalog):
-    name,a=validate_skill(skill,catalog)
+def compile_skill(skill,catalog,profile=None):
+    name,a=validate_skill(skill,catalog,profile=profile)
+    if universal_primitives_enabled():
+        from .robot_primitives import PRIMITIVE_SPECS
+        if name in PRIMITIVE_SPECS:
+            kwargs=', '.join(f'{k}={v!r}' for k,v in a.items())
+            return f'{name}({kwargs})',None
     if name=='inspect_object':return f'inspect_object({a["object"]!r},evidence={a["evidence"]!r})',None
     if name in {'restore_grip_pose','replan_grip_pose'}:return f'{name}({a["object"]!r})',dict(postcondition={'all':effects_for(name,a)})
     plan='plan_grasp' if name=='acquire_object' else 'plan_place'

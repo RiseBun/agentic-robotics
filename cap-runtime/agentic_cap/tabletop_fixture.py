@@ -93,5 +93,51 @@ class TabletopFixtureBackend(FixtureBackend):
             if self.recorded_descent!=obj or self.held!=obj:return dict(status='unknown',reason='fixture_recorded_path_missing')
             wait(8);self.recorded_descent=None;self.restored=obj;self.refuse_release=False;self.occluded=False
             return dict(status='verified',fixture_only=True)
+        def _prim_done(name, payload):
+            out = dict(primitive=name, evidence_ref=e.snapshot.get('evidence_ref'), fixture_only=True, **payload)
+            segment['primitive_result'] = out
+            e.event('universal_primitive_finished', **out)
+            return out
+        def prim_localize_3d(query, camera=None, pixel_uv=None):
+            e.checkpoint(segment)
+            if self.occluded:
+                return _prim_done('localize_3d', dict(status='unknown', query=query, reason='occluded_fixture'))
+            return _prim_done('localize_3d', dict(status='verified', query=query, camera=camera or 'overview',
+                position_xyz=[0.0, 0.0, 0.85], bbox_min_xyz=[-0.03, -0.03, 0.80], bbox_max_xyz=[0.03, 0.03, 0.90],
+                surface_normal_xyz=[0.0, 0.0, 1.0], extent_xyz=[0.06, 0.06, 0.10]))
+        def prim_propose_contact(target, mode, max_candidates=4):
+            e.checkpoint(segment)
+            if self.occluded:
+                return _prim_done('propose_contact', dict(status='unknown', target=target, mode=mode, candidates=[]))
+            cand = dict(contact_xyz=[0.0, 0.0, 0.85], approach_xyz=[0.0, 0.0, 0.97],
+                quat_wxyz=[0.0, 0.0, 1.0, 0.0], normal_xyz=[0.0, 0.0, 1.0], score=0.9, provider='fixture')
+            return _prim_done('propose_contact', dict(status='verified', target=target, mode=mode, candidates=[cand]))
+        def prim_look_at(target_xyz, camera=None, distance_m=0.35):
+            e.checkpoint(segment); wait(5); self.views += 1
+            if self.restore_after_view: self.occluded = False
+            return _prim_done('look_at', dict(status='verified', camera=camera or 'wrist', views_used=1, tcp_xyz=target_xyz))
+        def prim_move_free(arm, target_xyz, target_wxyz, exclude_object=None, held_bounds_xyz=None, speed_scale=0.5):
+            e.checkpoint(segment); wait(6)
+            return _prim_done('move_free', dict(status='verified', arm=arm, tcp_xyz=target_xyz, tcp_wxyz=target_wxyz, collision_aware=True))
+        def prim_move_compliant(arm, delta_xyz, frame, stiffness='medium', stop_on_force_n=None, speed_scale=0.25):
+            e.checkpoint(segment); wait(4)
+            return _prim_done('move_compliant', dict(status='verified', arm=arm, delta_xyz=delta_xyz, frame=frame, termination='target_reached'))
+        def prim_rotate_tool(arm, axis, angle_rad, frame='tool', stop_on_torque_nm=None):
+            e.checkpoint(segment); wait(4)
+            return _prim_done('rotate_tool', dict(status='verified', arm=arm, axis=axis, rotated_rad=angle_rad, termination='target_reached'))
+        def prim_control_ee(arm, command, width_m=None, max_force_n=None, preset=None):
+            e.checkpoint(segment); wait(3)
+            if command == 'open': self.held = None
+            return _prim_done('control_ee', dict(status='verified', arm=arm, command=command, measured_width_m=0.08 if command == 'open' else 0.02))
+        def prim_retract_safe(arm, distance_m=0.10, mode='vertical_clearance'):
+            e.checkpoint(segment); wait(4)
+            return _prim_done('retract_safe', dict(status='verified', arm=arm, mode=mode, distance_m=distance_m, preserved_gripper=True))
+        def prim_verify_state(predicates, expectation=None):
+            e.checkpoint(segment)
+            res = self.verify({'all': predicates}, e.observe())
+            return _prim_done('verify_state', dict(status=res['status'], reason=res.get('reason', 'fixture'), checks=res))
         return dict(plan_grasp=plan_grasp,plan_place=plan_place,execute_stage=execute_stage,set_gripper=gripper,
-                    inspect_object=inspect,restore_grip_pose=restore,verify_effect=lambda goal:self.verify(goal,e.observe()))
+                    inspect_object=inspect,restore_grip_pose=restore,verify_effect=lambda goal:self.verify(goal,e.observe()),
+                    localize_3d=prim_localize_3d,propose_contact=prim_propose_contact,look_at=prim_look_at,
+                    move_free=prim_move_free,move_compliant=prim_move_compliant,rotate_tool=prim_rotate_tool,
+                    control_ee=prim_control_ee,retract_safe=prim_retract_safe,verify_state=prim_verify_state)

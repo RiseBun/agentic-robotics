@@ -17,6 +17,7 @@ export class RuntimeClient {
     if (!response.ok) {
       const result = await response.json().catch(() => ({}));
       const error = new Error(result.error || `CaP 服务请求失败（${response.status}）`);
+      error.status = response.status;
       error.code = result.code || (response.status === 409 && /stale/i.test(result.error || '') ? 'STALE_REVISION' : 'RUNTIME_REQUEST_FAILED');
       throw error;
     }

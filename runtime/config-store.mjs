@@ -6,6 +6,7 @@ import { createSecretStore } from "./secret-store.mjs";
 import {
   BUILTIN_CHANNELS,
   BUILTIN_IDS,
+  findPreset,
   isBuiltinChannel,
   isValidChannelId,
   materializeChannel,
@@ -163,7 +164,7 @@ export function createConfigStore(
     return Object.values(document.channels).map(publicChannel);
   }
 
-  function applyChannelPatch(current, incoming) {
+  function applyChannelPatch(current, incoming, targetId = "") {
     const next = { ...current };
     if (Object.hasOwn(incoming, "label")) {
       const label = cleanString(incoming.label);
@@ -180,10 +181,18 @@ export function createConfigStore(
         } catch {
           throw new Error("渠道接口地址必须是有效的 HTTPS URL");
         }
-        const localTest =
-          process.env.EMBUDDIES_ALLOW_INSECURE_LOCALHOST === "1" &&
+        const isLoopbackHost = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(
+          parsed.hostname.toLowerCase(),
+        );
+        const allowBuiltinLoopback =
+          Boolean(findPreset(targetId)?.localLoopback) &&
           parsed.protocol === "http:" &&
-          ["127.0.0.1", "localhost", "::1"].includes(parsed.hostname);
+          isLoopbackHost;
+        const localTest =
+          (process.env.EMBUDDIES_ALLOW_INSECURE_LOCALHOST === "1" &&
+            parsed.protocol === "http:" &&
+            isLoopbackHost) ||
+          allowBuiltinLoopback;
         if (parsed.protocol !== "https:" && !localTest)
           throw new Error("渠道接口地址必须使用 HTTPS");
         if (parsed.username || parsed.password)
@@ -192,6 +201,7 @@ export function createConfigStore(
         const privateHost =
           hostname === "localhost" ||
           hostname === "::1" ||
+          hostname === "[::1]" ||
           /^127\./.test(hostname) ||
           /^10\./.test(hostname) ||
           /^192\.168\./.test(hostname) ||
@@ -269,7 +279,7 @@ export function createConfigStore(
     if (targetId) {
       if (!isValidChannelId(targetId)) throw new Error("渠道标识不合法");
       const current = { ...(channels[targetId] || {}) };
-      const saved = applyChannelPatch(current, incoming);
+      const saved = applyChannelPatch(current, incoming, targetId);
       const materialized = materializeChannel(targetId, saved);
       if (!materialized.builtin) {
         if (!materialized.baseURL)

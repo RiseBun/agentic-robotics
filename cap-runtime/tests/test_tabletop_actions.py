@@ -78,4 +78,23 @@ class ActionBoundaryTests(unittest.TestCase):
                 expected=dict(predicate='support_geometry',object='platform') if 'support' in destination else dict(predicate='region',region='left')
                 self.assertIn(expected,conditions)
 
+    def test_plan_place_waits_for_transient_unknown_holding_window_without_relaxing_failed(self):
+        b,s=self.backend('place_in_region',dict(object='block_a',region='left'))
+        b.reference={'block_a':{'observed_height_m':0.05}}
+        b.episode.observe=Mock(return_value=dict(
+            tcp_xyz=[0.,0.,0.95],tcp_wxyz=[0.,0.,1.,0.],
+            system=dict(task=dict(nodes=[dict(id='1:p1_action',skills=['place_in_region'],arguments=dict(object='block_a',region='left'))]))))
+        b._geometry_packet=Mock(return_value=({},{},dict(surface_q02_xyz=[-0.02,-0.02,0.92],surface_q98_xyz=[0.02,0.02,0.97])))
+        b.verify=Mock(return_value=dict(status='unknown',reason='independent_geometry_window_incomplete'))
+        b.wait_public_effect=Mock(return_value=dict(status='verified',reason='window_completed'))
+        ident=tools(b,s)['plan_place']('block_a',region='left')
+        self.assertIn(ident,b.plans)
+        b.wait_public_effect.assert_called_once()
+
+        b.verify=Mock(return_value=dict(status='failed',reason='gripper_not_closed'))
+        b.wait_public_effect=Mock()
+        with self.assertRaisesRegex(ValueError,'Current holding evidence'):
+            tools(b,s)['plan_place']('block_a',region='left')
+        b.wait_public_effect.assert_not_called()
+
 if __name__=='__main__':unittest.main()

@@ -329,7 +329,35 @@ class TabletopBackend:
                 e.checkpoint(segment)
                 e.cv.wait(min(.03,max(0,end-time.monotonic())))
 
-    def _plan_pose(self,segment,xyz,quat,exclude=None):
+    def _segment_open_vocab(self,cam,query,segment):
+        """On-demand open-vocabulary segmentation via SAM3 using only calibrated RGB-D."""
+        from cap_harness.contracts import CameraObservation,Pose
+        from cap_harness.providers.sam3.client import Sam3Provider
+        self.episode.checkpoint(segment)
+        T=np.asarray(cam['camera_to_world'],dtype=float)
+        q=Rotation.from_matrix(T[:3,:3]).as_quat()[[3,0,1,2]]
+        obs=CameraObservation(cam['rgb'],provider_depth(cam['depth']),cam['intrinsics'],
+            cam.get('name','overview'),Pose(T[:3,3],q,'world'),cam['captured_at'])
+        provider=Sam3Provider(os.environ.get('TABLETOP_SAM_URL','http://127.0.0.1:8114'),timeout_s=15,max_retries=0)
+        result=provider.segment_text(obs,query)
+        self.episode.checkpoint(segment)
+        if not getattr(result,'ok',False) or not getattr(result,'masks',None):
+            return None
+        best=max(result.masks,key=lambda m:float(getattr(m,'score',0.0)))
+        mask=np.asarray(getattr(best,'mask',best),dtype=bool)
+        if mask.sum()==0:
+            return None
+        try:
+            import cv2
+            count,labels,stats,_=cv2.connectedComponentsWithStats(mask.astype(np.uint8),8)
+            if count<2:return None
+            largest=1+int(np.argmax(stats[1:,cv2.CC_STAT_AREA]))
+            mask=labels==largest
+        except Exception:
+            pass
+        return mask
+
+    def _plan_pose(self,segment,xyz,quat,exclude=None,held_bounds_xyz=None,contact_corridor=None):
         from cap_harness.contracts import Pose,PlanningScene,PointCloud
         from cap_harness.providers.curobo.client import CuRoboProvider
         self.episode.checkpoint(segment)
@@ -340,14 +368,40 @@ class TabletopBackend:
             p,objects,o=self._geometry_packet(exclude,segment)
             mask=objects[exclude]['mask'];points,_=project(p['cameras'][o['camera']],~mask)
             points=points[(points[:,2]>.75)&(points[:,2]<1.8)]
+        if contact_corridor is not None and len(points):
+            # For intentional compliant contact (push/press/slide), carve only the
+            # tabletop-above corridor along [start, end] while preserving the table surface.
+            a_pt=np.asarray(contact_corridor[0],dtype=float);b_pt=np.asarray(contact_corridor[1],dtype=float)
+            ab=b_pt[:2]-a_pt[:2];ab2=float(np.dot(ab,ab))
+            if ab2>1e-8:
+                t_proj=np.clip(((points[:,:2]-a_pt[:2])@ab)/ab2,0.0,1.0)
+                closest=a_pt[:2]+t_proj[:,None]*ab[None,:]
+                dist_xy=np.linalg.norm(points[:,:2]-closest,axis=1)
+            else:
+                dist_xy=np.linalg.norm(points[:,:2]-a_pt[:2],axis=1)
+            in_corridor=(dist_xy<0.09)&(points[:,2]>0.806)&(points[:,2]<max(a_pt[2],b_pt[2])+0.12)
+            points=points[~in_corridor]
         points=points[::max(1,len(points)//15000)]-self.base_T[:3,3]
+        # Conservative obstacle voxel inflation when carrying a measured held object
+        # (bounds approximation only, not a full attached-mesh collision proof).
+        voxel_size=0.01
+        held_margin_m=0.0
+        if held_bounds_xyz is not None:
+            held_margin_m=min(0.04,max(0.0,float(max(held_bounds_xyz))*0.5))
+            voxel_size=max(0.01,min(0.045,0.01+held_margin_m))
+        elif self.held_hint and self.held_hint in self.reference:
+            span=self.reference[self.held_hint].get('surface_span_xyz')
+            if span:
+                held_margin_m=min(0.035,max(0.0,float(max(span[:2]))*0.5))
+                voxel_size=max(0.01,min(0.04,0.01+held_margin_m))
         state,context=self._typed_state(self.episode.observe())
         provider=CuRoboProvider(timeout_s=60,max_retries=0,control_period_s=self.period)
         pose=Pose(np.array(xyz)-self.base_T[:3,3],np.array(quat),'robot_base')
         self.episode.event('motion_plan_requested', target_xyz=list(map(float,xyz)), target_wxyz=list(map(float,quat)),
             robot_base_world=self.base_T[:3,3].tolist(), scene_points=len(points), start_joints=state.joint_positions['primary'].tolist(),
+            voxel_size_m=voxel_size, held_clearance_margin_m=held_margin_m,
             evidence_ref=self.episode.snapshot.get('evidence_ref'))
-        result=provider.plan_to_pose(state,pose,scene=PlanningScene(PointCloud(points,'robot_base')),context=context)
+        result=provider.plan_to_pose(state,pose,scene=PlanningScene(PointCloud(points,'robot_base'),voxel_size_m=voxel_size),context=context)
         self.episode.checkpoint(segment)
         if not result.ok or result.trajectory is None:raise ValueError(str(result.error))
         trajectory=result.trajectory
