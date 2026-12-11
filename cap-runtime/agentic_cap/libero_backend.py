@@ -585,7 +585,7 @@ class LiberoBackend:
             self.adapter = LiberoAdapter(
                 camera_height=240,
                 camera_width=320,
-                horizon=5000,
+                horizon=20000,
                 init_mode=init_mode,
             )
 
@@ -908,7 +908,7 @@ class LiberoBackend:
                 grip_norm = snapshot.get('gripper_normalized')
                 cmd = snapshot.get('last_gripper_command')
                 tcp = snapshot.get('tcp_xyz') or [0.0, 0.0, 0.0]
-                if cmd != 'closed' or (grip_norm is not None and grip_norm >= 0.75):
+                if cmd != 'closed' or (grip_norm is not None and grip_norm >= 0.96):
                     results.append(dict(condition=cond, status='failed', reason='gripper_is_open', gripper_normalized=grip_norm))
                     continue
                 with self._obs_lock:

@@ -278,6 +278,12 @@ class LiberoUnitTest(unittest.TestCase):
         self.assertEqual(v_fail['status'], 'failed')
         self.assertEqual(v_fail['conditions'][0]['reason'], 'object_not_inside_container')
 
+        # Wide 6.2cm solid object (e.g. soup can / cream cheese box) holds closed jaws at grip_norm=0.78 -> must verify holding!
+        snap_wide_hold = {'gripper_normalized': 0.78, 'last_gripper_command': 'closed', 'tcp_xyz': [0.75, 0.03, 0.22]}
+        v_hold = backend.verify({'all': [{'predicate': 'holding', 'object': 'soup can#0'}]}, snap_wide_hold)
+        self.assertEqual(v_hold['status'], 'verified')
+        self.assertEqual(v_hold['conditions'][0]['reason'], 'proprioceptive_jaw_width_and_lift_confirmed')
+
 
 if __name__ == '__main__':
     unittest.main()
