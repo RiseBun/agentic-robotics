@@ -1168,7 +1168,7 @@ class LiberoBackend:
                 ))
         else:
             gz = float(max(lo[2] + 0.012, hi[2] - min(0.045, ez * 0.35)))
-            for idx, (q, tag) in enumerate(([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x')):
+            for idx, (q, tag) in enumerate((([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'))):
                 candidates.append(dict(
                     candidate_key=f'{target}:{tag}',
                     contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(gz, 4)],

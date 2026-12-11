@@ -221,6 +221,18 @@ class LiberoUnitTest(unittest.TestCase):
             places=3,
         )
 
+        # Narrow tall bottle/can (extent <= 0.072m) must generate centroid grasps cleanly at ~35% below top
+        bottle = {
+            'position_xyz': [0.55, -0.10, 0.07],
+            'bbox_min_xyz': [0.525, -0.125, 0.0],
+            'bbox_max_xyz': [0.575, -0.075, 0.14],
+            'extent_xyz': [0.05, 0.05, 0.14],
+        }
+        bcands = backend._build_grasp_candidates('red bottle#0', bottle, max_candidates=4)
+        self.assertEqual(len(bcands), 2)
+        self.assertEqual(bcands[0]['candidate_key'], 'red bottle#0:centroid_y')
+        self.assertAlmostEqual(bcands[0]['contact_xyz'][2], 0.095, places=3)
+
     def test_overlapping_cross_query_detection_warns_instead_of_next_to(self):
         # Cross-query duplicate detection (e.g. 'gray bowl' re-segmenting 'black bowl') must warn same_or_overlapping_with
         dup_objs = {
