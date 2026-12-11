@@ -156,6 +156,9 @@ def serve(manager, host, port, token, provenance=None):
                 if method == 'GET' and parts == ['health']:
                     return self.send(200, dict(service='agentic-cap', protocol=1, **provenance))
                 if method == 'GET' and parts == ['system']:
+                    if provenance.get('backend') == 'libero':
+                        from .libero_backend import libero_system_description
+                        return self.send(200, libero_system_description())
                     from .tabletop_scene import system_description
                     return self.send(200, system_description())
                 if method == 'POST' and parts == ['episodes']:
@@ -276,7 +279,7 @@ def main():
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8120)
     parser.add_argument('--records', default='./robot-records')
-    parser.add_argument('--backend', choices=['tabletop', 'fixture', 'cap'], default='tabletop')
+    parser.add_argument('--backend', choices=['tabletop', 'libero', 'fixture', 'cap'], default='tabletop')
     parser.add_argument('--upstream', help='Existing CaP-X checkout')
     parser.add_argument('--evaluation', action='store_true', help='Record private scoring; never expose to the model')
     args = parser.parse_args()
@@ -290,6 +293,9 @@ def main():
     elif args.backend == 'tabletop':
         from .tabletop_backend import TabletopBackend
         factory = lambda episode: TabletopBackend(episode, evaluation=args.evaluation)
+    elif args.backend == 'libero':
+        from .libero_backend import LiberoBackend
+        factory = lambda episode: LiberoBackend(episode, evaluation=args.evaluation)
     else:
         from .cap_backend import CaPBackend
         from .tabletop_backend import TabletopBackend

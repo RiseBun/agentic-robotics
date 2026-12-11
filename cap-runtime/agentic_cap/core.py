@@ -13,7 +13,7 @@ from .feedback import EffectError, feedback
 from .robot_system import RobotSystem, TaskExecutive
 from .skills import DEFINITIONS, compile_skill, validate_skill
 
-TASKS = {'cube_lifting', 'cube_stack', 'cube_restack', 'tabletop'}
+TASKS = {'cube_lifting', 'cube_stack', 'cube_restack', 'tabletop', 'libero'}
 DEFAULTS = dict(decisions=12, calls=40, motion_steps=1500, wall_seconds=300)
 POST_ACTION_EVIDENCE_TIMEOUT_SECONDS = 3.0
 
@@ -865,6 +865,9 @@ class Manager:
                     if data.get('task') == 'tabletop':
                         from .tabletop_system import TabletopSystem
                         system_class = TabletopSystem
+                    elif data.get('task') == 'libero':
+                        from .libero_backend import LiberoSystem
+                        system_class = LiberoSystem
                     system = system_class(data['id'])
                     system.latest = data['system']
                     data['system'] = system.view(data['revision'], 'interrupted')
@@ -877,7 +880,7 @@ class Manager:
         if index.exists():
             self.keys = json.loads(index.read_text())
 
-    def create(self, request_id, task=None, seed=0, goal=None, limits=None, scene=None, policy=None):
+    def create(self, request_id, task=None, seed=0, goal=None, limits=None, scene=None, policy=None, suite=None, task_id=None, init_mode=None):
         with self.lock:
             if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
                 raise ValueError('request_id must be a 1..128 character string')
@@ -890,6 +893,9 @@ class Manager:
                 scene = "tabletop_v1"
             payload = dict(task=task, seed=seed, goal=goal, limits=limits)
             if scene is not None: payload["scene"] = scene
+            if suite is not None: payload["suite"] = suite
+            if task_id is not None: payload["task_id"] = int(task_id)
+            if init_mode is not None: payload["init_mode"] = init_mode
             if policy is not None:
                 if task != 'tabletop' or policy not in {'system','direct_cap'}:raise ValueError('Unsupported execution policy')
                 payload['policy'] = policy
@@ -913,6 +919,9 @@ class Manager:
             if task == "tabletop":
                 from .tabletop_episode import TabletopEpisode
                 episode_class = TabletopEpisode
+            elif task == "libero":
+                from .libero_backend import LiberoEpisode
+                episode_class = LiberoEpisode
             episode = episode_class(self.root, task, seed, goal, self.factory, limits,
                               episode_id=episode_id, creation=dict(request_id=request_id, payload=payload))
             self.episodes[episode.id] = episode

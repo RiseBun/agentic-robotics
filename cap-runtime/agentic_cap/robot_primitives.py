@@ -28,7 +28,7 @@ PRIMITIVE_SPECS = {
         required_capabilities=['rgbd_perception'],
         parameters=['target', 'mode'],
         optional_parameters=['max_candidates'],
-        modes=['grasp', 'push', 'press'],
+        modes=['grasp', 'place', 'push', 'press'],
         requires=[],
         ensures=[],
         effects=[],
@@ -194,6 +194,17 @@ def default_panda_profile():
             max_torque_nm=0.0,
         ),
     )
+
+
+def default_libero_panda_profile():
+    """Capability manifest for the single-arm Panda in LIBERO (robot_base frame)."""
+    profile = default_panda_profile()
+    profile['robot_id'] = 'panda_libero'
+    profile['workspace_bounds_m'] = dict(
+        min=[0.05, -0.55, -0.05],
+        max=[0.95, 0.55, 0.65],
+    )
+    return profile
 
 
 def _has_capability(profile, cap):
@@ -489,6 +500,8 @@ def validate_primitive_call(profile, name, arguments):
                 parts = [s.strip() for s in p.split(':') if s.strip()]
                 if parts == ['empty_gripper']:
                     normalized_preds.append(dict(predicate='empty_gripper'))
+                elif len(parts) == 3 and parts[0] == 'on':
+                    normalized_preds.append(dict(predicate='on', object=parts[1], support=parts[2]))
                 elif len(parts) == 2 and parts[0] in {'holding', 'moved', 'visible', 'geometry'}:
                     normalized_preds.append(dict(predicate=parts[0], object=parts[1]))
                 else:

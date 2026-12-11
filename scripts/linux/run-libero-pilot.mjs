@@ -1,0 +1,563 @@
+#!/usr/bin/env node
+// Real LIBERO-Spatial benchmark pilot on Thor:
+// Local Qwen/Qwen3.8-27B-FP8 + standalone SAM3(:8114) + GraspNet(:8115) + cuRobo(:8118)
+// through agentic_cap.server (--backend libero --evaluation) with zero simulator ground-truth leakage.
+//
+// Usage:
+//   node scripts/linux/run-libero-pilot.mjs --mode verified --tasks 0,1,2,3,4 --seeds 1,2 --out research/libero_spatial_pilot_20261210
+//   node scripts/linux/run-libero-pilot.mjs --mode baseline --tasks 0,1,2,3,4 --seeds 1,2 --out research/libero_spatial_pilot_20261210
+
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "../..");
+const capRuntime = path.join(repoRoot, "cap-runtime");
+const pyBin = path.join(repoRoot, ".venv-libero", "bin", "python");
+
+function parseArgs(argv) {
+  const args = {
+    mode: "verified", // "verified" (Arm B: 3-valued gate) | "baseline" (Arm A: self-reported finish)
+    suite: "libero_spatial",
+    tasks: [0, 1, 2, 3, 4],
+    seeds: [1, 2],
+    maxDecisions: 28,
+    vllmUrl: "http://127.0.0.1:8000/v1/chat/completions",
+    model: "Qwen/Qwen3.8-27B-FP8",
+    out: path.join(repoRoot, "research", "libero_spatial_pilot_v2_20261211"),
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const k = argv[i], v = argv[i + 1];
+    if (k === "--mode" && v) { args.mode = v; i++; }
+    else if (k === "--suite" && v) { args.suite = v; i++; }
+    else if (k === "--tasks" && v) { args.tasks = v.split(",").map((x) => Number(x.trim())); i++; }
+    else if (k === "--seeds" && v) { args.seeds = v.split(",").map((x) => Number(x.trim())); i++; }
+    else if (k === "--max-decisions" && v) { args.maxDecisions = Number(v); i++; }
+    else if (k === "--out" && v) { args.out = path.isAbsolute(v) ? v : path.join(repoRoot, v); i++; }
+  }
+  return args;
+}
+
+function buildSystemPrompt(mode) {
+  const verifyBlock = mode === "verified"
+    ? `9. verify_state: {"predicates": [{"predicate": "holding"|"on"|"empty_gripper"|"moved", ...}]}
+   - Runs 3-valued public RGB-D + proprioception verification ("verified" | "failed" | "unknown").`
+    : ``;
+  const step6 = mode === "verified"
+    ? `6. Call verify_state([{"predicate":"holding","object":"black bowl#1"}]). If failed, open gripper and retry with another grasp candidate!`
+    : `6. After lifting, proceed to placement.`;
+  const step9 = mode === "verified"
+    ? `9. Call verify_state([{"predicate":"on","object":"black bowl#1","support":"plate"},{"predicate":"empty_gripper"}]) and then call finish when verified.`
+    : `9. Call finish when you believe the task is complete.`;
+
+  return `You are the high-level Robot-Use Agent (RUA) controlling a single-arm Franka Panda robot in robot_base coordinates (meters, quaternion wxyz).
+You MUST solve the task using ONLY the registered universal primitives below. Never invent coordinates without first calling localize_3d / propose_contact.
+
+Registered Universal Primitives:
+1. localize_3d: {"query": string, "camera"?: "overview"|"wrist"}
+   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 4 instances (id like "black bowl#0", "black bowl#1") with 3D position_xyz, bbox_min_xyz, bbox_max_xyz, extent_xyz, and a public Set-of-Mark image showing #0, #1, ... tags.
+2. propose_contact: {"target": string, "mode": "grasp"|"place"|"push"|"press", "max_candidates"?: 1..8}
+   - Returns collision-aware 3D candidates {approach_xyz, contact_xyz, lift_xyz, quat_wxyz, grasp_offset_xy}.
+   - IMPORTANT: For wide objects (like bowls > 7.2cm), mode="grasp" proposes rim grasps and automatically tracks grasp_offset_xy; when you later call mode="place" on the destination (e.g. "plate") while holding the object, it automatically aligns the held object's center onto the destination!
+3. move_free: {"arm": "primary", "target_xyz": [x,y,z], "target_wxyz": [w,x,y,z], "exclude_object"?: string}
+   - Collision-checked free-space motion via cuRobo. Always pass exclude_object when approaching/descending onto a target object.
+4. move_compliant: {"arm": "primary", "delta_xyz": [dx,dy,dz], "frame": "world"|"tool"}
+   - Bounded low-speed contact-corridor motion (|delta| <= 0.25m). Ideal for descending into contact or pushing/sliding.
+5. rotate_tool: {"arm": "primary", "axis": "x"|"y"|"z", "angle_rad": number, "frame"?: "tool"|"world"}
+6. control_ee: {"arm": "primary", "command": "open"|"close"}
+   - Opens or closes the parallel-jaw gripper and reports proprioceptive width.
+7. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
+   - Safely lifts the arm straight up while preserving gripper state.
+8. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
+${verifyBlock}
+
+Recommended Pick-and-Place Workflow:
+1. Call localize_3d using SIMPLE VISUAL APPEARANCE queries (color + object category, e.g. "black bowl", "white plate", "small white cup", "cookie box", "wooden cabinet", "stove") — avoid rare brand/jargon words like "akita" or "ramekin"! If localize_3d returns status="unknown" (low_confidence_segmentation), immediately retry with a simpler visual description (e.g. "small white bowl" or "white cup" instead of "ramekin", "box" instead of "cookies box").
+2. When multiple identical objects exist (e.g. "black bowl#0", "black bowl#1"), ALWAYS localize the spatial landmark(s) mentioned in the instruction AND inspect BOTH the 3D coordinates AND the Set-of-Mark (#0, #1, ...) image carefully so you select the EXACT target instance requested!
+3. Call propose_contact(target="black bowl#1", mode="grasp") to get approach_xyz, contact_xyz, lift_xyz, quat_wxyz.
+4. Ensure gripper is open (if not already open), move_free to approach_xyz (with exclude_object="black bowl#1"), then move_free directly to contact_xyz (with exclude_object="black bowl#1") so the TCP lands at the exact 3D rim height!
+5. Call control_ee(arm="primary", command="close"), then retract_safe(arm="primary", distance_m=0.16) (or move_free to lift_xyz).
+${step6}
+7. Call propose_contact(target="plate", mode="place") to get center-aligned approach_xyz and contact_xyz.
+8. Move to place approach_xyz via move_free, descend directly to place contact_xyz via move_free, call control_ee(arm="primary", command="open"), and retract_safe(arm="primary", distance_m=0.15).
+${step9}
+
+Workspace bounds (robot_base): x in [0.05, 0.95], y in [-0.55, 0.55], z in [-0.05, 0.65].
+
+Reply with EXACTLY ONE JSON object (no markdown fences, no extra prose):
+- To run a primitive:
+  {"decision":"run_primitive","primitive":{"name":"localize_3d","arguments":{"query":"black bowl"}},"message":"brief reason"}
+- To finish the task:
+  {"decision":"finish","message":"brief summary"}`;
+}
+
+function stripJson(text) {
+  return String(text || "")
+    .trim()
+    .replace(/^<think>[\s\S]*?<\/think>\s*/i, "")
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+}
+
+async function apiReq(baseUrl, token, method, route, body) {
+  const res = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data;
+  try { data = JSON.parse(text); } catch { data = { raw: text }; }
+  if (!res.ok) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+  return data;
+}
+
+async function fetchImageDataUrl(baseUrl, token, epId, name) {
+  const res = await fetch(`${baseUrl}/episodes/${epId}/artifact?name=${encodeURIComponent(name)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  const buf = Buffer.from(await res.arrayBuffer());
+  return `data:image/png;base64,${buf.toString("base64")}`;
+}
+
+async function waitSegmentDone(baseUrl, token, epId, segId, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ep = await apiReq(baseUrl, token, "GET", `/episodes/${epId}`);
+    const seg = ep.segments?.[segId];
+    if (seg && seg.execution !== "running") return { ep, seg };
+    if (["closed", "failed", "budget_exhausted"].includes(ep.status)) return { ep, seg };
+    await delay(200);
+  }
+  throw new Error(`Segment ${segId} timed out`);
+}
+
+async function callVllm(vllmUrl, model, messages, temperature = 0.0) {
+  const t0 = Date.now();
+  const res = await fetch(vllmUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature,
+      max_tokens: 512,
+      response_format: { type: "json_object" },
+      chat_template_kwargs: { enable_thinking: false },
+    }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(`vLLM HTTP ${res.status}: ${JSON.stringify(data).slice(0, 300)}`);
+  const elapsedMs = Date.now() - t0;
+  const content = data.choices?.[0]?.message?.content || "";
+  return { content, usage: data.usage || {}, elapsedMs };
+}
+
+function defaultGoalForTask(suite, taskId, language) {
+  // General structural goal extraction for LIBERO-Spatial ("Pick the akita black bowl ... and place it on the plate")
+  const lang = String(language || "").toLowerCase();
+  if (lang.includes("bowl") && lang.includes("plate")) {
+    return {
+      all: [
+        { predicate: "on", object: "black bowl", support: "plate" },
+        { predicate: "empty_gripper" },
+      ],
+    };
+  }
+  return { all: [{ predicate: "empty_gripper" }] };
+}
+
+async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed) {
+  const epStarted = Date.now();
+  const reqId = `libero-${args.mode}-${args.suite}-t${taskId}-s${seed}-${crypto.randomUUID().slice(0, 8)}`;
+
+  // Create episode with placeholder empty_gripper goal first, then inspect task language & update goal
+  const created = await apiReq(baseUrl, token, "POST", "/episodes", {
+    request_id: reqId,
+    task: "libero",
+    suite: args.suite,
+    task_id: taskId,
+    seed,
+    init_mode: "saved",
+    goal: { all: [{ predicate: "on", object: "black bowl", support: "plate" }, { predicate: "empty_gripper" }] },
+    limits: { decisions: 28, calls: 90, motion_steps: 4500, wall_seconds: 360 },
+  });
+  const epId = created.id;
+
+  // Wait until episode status == 'ready' AND first capture populated task_metadata.language & image_ref
+  let obs = null;
+  for (let i = 0; i < 200; i++) {
+    const st = await apiReq(baseUrl, token, "GET", `/episodes/${epId}`);
+    if (st.status === "failed") throw new Error(`Episode ${epId} failed during init`);
+    if (st.status === "ready") {
+      obs = await apiReq(baseUrl, token, "GET", `/episodes/${epId}/observe`);
+      if (obs.task_metadata?.language && obs.image_ref) break;
+    }
+    await delay(150);
+  }
+  if (!obs || !obs.task_metadata?.language) {
+    throw new Error(`Episode ${epId} never populated task_metadata.language`);
+  }
+  const taskMeta = obs.task_metadata;
+  const language = taskMeta.language;
+  const goal = defaultGoalForTask(args.suite, taskId, language);
+
+  const trace = [];
+  let verifyRejections = 0;
+  let verifyStateFails = 0;
+  let jsonParseErrors = 0;
+  let lastHadParseError = false;
+  let publicClaimedSuccess = false;
+  let finalStatus = "budget_exhausted";
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+  let totalLlmMs = 0;
+  let lastSomRef = null;
+  let targetObjAlias = null; // e.g. "black bowl#1" once the agent chooses an instance
+
+  // Compact sliding history of text turns (images only attached on latest user message to save tokens!)
+  const history = [];
+
+  for (let step = 1; step <= args.maxDecisions; step++) {
+    obs = await apiReq(baseUrl, token, "GET", `/episodes/${epId}/observe`);
+    const epState = await apiReq(baseUrl, token, "GET", `/episodes/${epId}`);
+    if (epState.status !== "ready") {
+      finalStatus = epState.status;
+      break;
+    }
+
+    const overviewUrl = obs.image_ref ? await fetchImageDataUrl(baseUrl, token, epId, obs.image_ref) : null;
+    const somUrl = lastSomRef ? await fetchImageDataUrl(baseUrl, token, epId, lastSomRef) : null;
+
+    const stateSummary = {
+      step,
+      remaining_decisions: args.maxDecisions - step + 1,
+      task_language: language,
+      tcp_xyz: obs.tcp_xyz?.map((v) => Number(v.toFixed(4))),
+      tcp_wxyz: obs.tcp_wxyz?.map((v) => Number(v.toFixed(4))),
+      gripper_normalized: Number((obs.gripper_normalized ?? 0).toFixed(4)),
+      last_gripper_command: obs.last_gripper_command,
+      localized_objects: obs.localized_objects || {},
+    };
+
+    const userContent = [];
+    if (overviewUrl) userContent.push({ type: "image_url", image_url: { url: overviewUrl } });
+    if (somUrl) userContent.push({ type: "image_url", image_url: { url: somUrl } });
+    userContent.push({
+      type: "text",
+      text: `Current observation (robot_base frame):\n${JSON.stringify(stateSummary)}\n` +
+        (somUrl ? `Note: The second image is the latest Set-of-Mark (#0, #1, ...) overlay from localize_3d.\n` : "") +
+        `Choose the next single primitive or finish. Output strictly one JSON object.`,
+    });
+
+    const messages = [
+      { role: "system", content: buildSystemPrompt(args.mode) },
+      ...history.slice(-14),
+      { role: "user", content: userContent },
+    ];
+
+    let llm;
+    try {
+      llm = await callVllm(args.vllmUrl, args.model, messages, lastHadParseError ? 0.2 : 0.0);
+    } catch (err) {
+      trace.push({ step, error: `vllm_error: ${err.message}` });
+      finalStatus = "llm_error";
+      break;
+    }
+    totalPromptTokens += llm.usage.prompt_tokens || 0;
+    totalCompletionTokens += llm.usage.completion_tokens || 0;
+    totalLlmMs += llm.elapsedMs;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(stripJson(llm.content));
+      lastHadParseError = false;
+    } catch (err) {
+      jsonParseErrors += 1;
+      lastHadParseError = true;
+      trace.push({ step, raw: llm.content.slice(0, 300), error: "json_parse_error", elapsedMs: llm.elapsedMs });
+      history.push(
+        { role: "user", content: `Step ${step} observation: tcp=${JSON.stringify(stateSummary.tcp_xyz)}, grip=${stateSummary.last_gripper_command}` },
+        { role: "assistant", content: llm.content.slice(0, 300) },
+        { role: "user", content: `PROTOCOL ERROR: Invalid JSON (${err.message}). Return ONLY a single valid JSON object.` },
+      );
+      continue;
+    }
+
+    history.push(
+      { role: "user", content: `Step ${step} state: tcp=${JSON.stringify(stateSummary.tcp_xyz)}, grip=${stateSummary.last_gripper_command}(${stateSummary.gripper_normalized})` },
+      { role: "assistant", content: JSON.stringify(parsed) },
+    );
+
+    if (parsed.decision === "finish") {
+      if (args.mode === "baseline") {
+        // Arm A: Unverified self-reported completion
+        publicClaimedSuccess = true;
+        finalStatus = "completed_unverified";
+        trace.push({ step, decision: "finish", mode: "baseline", message: parsed.message, elapsedMs: llm.elapsedMs });
+        break;
+      }
+
+      // Arm B: 3-valued public verification gate via runtime!
+      // If agent already identified a specific bowl instance (e.g. black bowl#1), verify using that instance so anti-FP checks the exact origin!
+      const verifyPreds = goal.all.map((c) => (c.predicate === "on" && targetObjAlias ? { ...c, object: targetObjAlias } : c));
+      let verRes;
+      try {
+        // Run verify_state through the runtime plan + skill execution so it's recorded cleanly in episode trace!
+        const planId = `p-ver-${step}`;
+        const pResp = await apiReq(baseUrl, token, "POST", `/episodes/${epId}/plan`, {
+          request_id: `plan-${planId}`,
+          revision: epState.revision,
+          plan: { nodes: [{ id: "verify_finish", skill: { name: "verify_state", arguments: { predicates: verifyPreds } }, depends_on: [] }] },
+        });
+        const freshObs = await apiReq(baseUrl, token, "GET", `/episodes/${epId}/observe`);
+        const node = freshObs.system.task.nodes[0];
+        const sResp = await apiReq(baseUrl, token, "POST", `/episodes/${epId}/skills`, {
+          request_id: `skill-${planId}`,
+          revision: freshObs.revision,
+          state_id: freshObs.system.state_id,
+          task_node: node.id,
+          skill: { name: "verify_state", arguments: { predicates: verifyPreds } },
+        });
+        const { seg } = await waitSegmentDone(baseUrl, token, epId, sResp.segment_id);
+        verRes = seg?.primitive_result || { status: "unknown", reason: "missing_verify_result" };
+      } catch (err) {
+        verRes = { status: "unknown", reason: err.message };
+      }
+
+      if (verRes.status === "verified") {
+        publicClaimedSuccess = true;
+        finalStatus = "completed_verified";
+        trace.push({ step, decision: "finish", verification: verRes, elapsedMs: llm.elapsedMs });
+        break;
+      } else {
+        verifyRejections += 1;
+        trace.push({ step, decision: "finish_rejected", verification: verRes, elapsedMs: llm.elapsedMs });
+        history.push({
+          role: "user",
+          content: `FINISH REJECTED by 3-valued public verifier (status=${verRes.status}): ${JSON.stringify(verRes.checks || verRes)}.\n` +
+            `Do NOT call finish again until the physical failure or occlusion is resolved (e.g., retract_safe if occluded, re-localize, re-grasp or re-place if missed).`,
+        });
+        continue;
+      }
+    }
+
+    if (parsed.decision !== "run_primitive" || !parsed.primitive?.name) {
+      trace.push({ step, decision: parsed.decision, error: "invalid_decision_schema", elapsedMs: llm.elapsedMs });
+      history.push({
+        role: "user",
+        content: `PROTOCOL ERROR: decision must be "run_primitive" (with primitive:{name,arguments}) or "finish".`,
+      });
+      continue;
+    }
+
+    const prim = parsed.primitive;
+    if (args.mode === "baseline" && prim.name === "verify_state") {
+      trace.push({ step, primitive: prim.name, arguments: prim.arguments, error: "verify_state_disabled_in_baseline", elapsedMs: llm.elapsedMs });
+      history.push({ role: "user", content: `Primitive verify_state is not available in baseline mode. Choose an action/perception primitive or finish.` });
+      continue;
+    }
+    if (prim.name === "propose_contact" && prim.arguments?.mode === "grasp" && typeof prim.arguments?.target === "string") {
+      targetObjAlias = prim.arguments.target;
+    }
+
+    try {
+      const planId = `p-${step}-${crypto.randomUUID().slice(0, 6)}`;
+      await apiReq(baseUrl, token, "POST", `/episodes/${epId}/plan`, {
+        request_id: `plan-${planId}`,
+        revision: epState.revision,
+        plan: { nodes: [{ id: `n${step}`, skill: { name: prim.name, arguments: prim.arguments || {} }, depends_on: [] }] },
+      });
+      const freshObs = await apiReq(baseUrl, token, "GET", `/episodes/${epId}/observe`);
+      const node = freshObs.system.task.nodes[0];
+      const sResp = await apiReq(baseUrl, token, "POST", `/episodes/${epId}/skills`, {
+        request_id: `skill-${planId}`,
+        revision: freshObs.revision,
+        state_id: freshObs.system.state_id,
+        task_node: node.id,
+        skill: { name: prim.name, arguments: node.arguments },
+      });
+      const { seg } = await waitSegmentDone(baseUrl, token, epId, sResp.segment_id);
+      const pres = seg?.primitive_result || { status: seg?.execution === "completed" ? "verified" : "failed", error: seg?.error };
+      if (prim.name === "verify_state" && pres.status && pres.status !== "verified") {
+        verifyStateFails += 1;
+      }
+      if (prim.name === "localize_3d" && pres.som_image_ref) {
+        lastSomRef = pres.som_image_ref;
+      } else if (["move_free", "move_compliant", "retract_safe", "control_ee"].includes(prim.name)) {
+        lastSomRef = null; // clear stale SoM after physical motion
+      }
+      trace.push({
+        step,
+        primitive: prim.name,
+        arguments: prim.arguments,
+        execution: seg?.execution,
+        result: pres,
+        error: seg?.error || null,
+        elapsedMs: llm.elapsedMs,
+      });
+      history.push({
+        role: "user",
+        content: `Primitive ${prim.name} result: ${JSON.stringify(pres)}${seg?.error ? ` | error=${seg.error}` : ""}`,
+      });
+    } catch (err) {
+      trace.push({ step, primitive: prim.name, arguments: prim.arguments, error: err.message, elapsedMs: llm.elapsedMs });
+      history.push({
+        role: "user",
+        content: `Primitive ${prim.name} REJECTED by runtime guard: ${err.message}. Fix arguments or strategy.`,
+      });
+    }
+  }
+
+  // Close episode cleanly (triggers final offline _private_score())
+  await apiReq(baseUrl, token, "POST", `/episodes/${epId}/close`, {}).catch(() => {});
+
+  // Read offline ground truth STRICTLY AFTER episode close
+  const privPath = path.join(runtimeRoot, epId, "evaluation-private.jsonl");
+  const privLines = (await fs.readFile(privPath, "utf8").catch(() => ""))
+    .trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const lastPriv = privLines[privLines.length - 1] || {};
+  const offlineSuccess = Boolean(lastPriv.check_success);
+  const everSucceeded = privLines.some((r) => Boolean(r.check_success));
+  const wallSec = Number(((Date.now() - epStarted) / 1000).toFixed(2));
+  const decisions = trace.length;
+
+  return {
+    mode: args.mode,
+    suite: args.suite,
+    taskId,
+    seed,
+    language,
+    episodeId: epId,
+    finalStatus,
+    publicClaimedSuccess,
+    offlineSuccess,
+    everSucceeded,
+    falseCompletion: publicClaimedSuccess && !offlineSuccess,
+    verifyRejections,
+    verifyStateFails,
+    jsonParseErrors,
+    recoveredAfterVerifyFail: (verifyRejections > 0 || verifyStateFails > 0) && offlineSuccess,
+    recoveredAfterReject: verifyRejections > 0 && offlineSuccess,
+    decisions,
+    wallSec,
+    avgLlmSec: decisions ? Number((totalLlmMs / decisions / 1000).toFixed(2)) : 0,
+    totalPromptTokens,
+    totalCompletionTokens,
+    trace,
+  };
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const armDir = path.join(args.out, `arm_${args.mode}`);
+  await fs.rm(armDir, { recursive: true, force: true }).catch(() => {});
+  await fs.mkdir(armDir, { recursive: true });
+  const runtimeRoot = path.join(armDir, "runtime-records");
+  await fs.mkdir(runtimeRoot, { recursive: true });
+  const token = `libero-pilot-token-${crypto.randomUUID()}`;
+
+  const serverProgram = `from agentic_cap.core import Manager
+from agentic_cap.server import serve, runtime_provenance
+from agentic_cap.libero_backend import LiberoBackend
+import sys, json
+mgr = Manager(sys.argv[1], lambda ep: LiberoBackend(ep, evaluation=True))
+s = serve(mgr, '127.0.0.1', 0, sys.argv[2], runtime_provenance('libero'))
+print(json.dumps({'port': s.server_address[1]}), flush=True)
+s.serve_forever()`;
+
+  const child = spawn(pyBin, ["-u", "-c", serverProgram, runtimeRoot, token], {
+    cwd: capRuntime,
+    env: {
+      ...process.env,
+      PYTHONPATH: capRuntime,
+      MUJOCO_GL: "egl",
+      PYOPENGL_PLATFORM: "egl",
+      TABLETOP_UNIVERSAL_PRIMITIVES: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let out = "", err = "";
+  child.stdout.on("data", (b) => { out += b; });
+  child.stderr.on("data", (b) => { err += b; });
+
+  const results = [];
+  try {
+    for (let i = 0; i < 200 && !out.includes("\n"); i++) await delay(100);
+    if (!out.includes("\n")) throw new Error("LIBERO runtime server failed to start: " + err);
+    const { port } = JSON.parse(out.split("\n")[0]);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    console.log(`[LIBERO Pilot] mode=${args.mode} suite=${args.suite} tasks=${args.tasks} seeds=${args.seeds} server=:${port}`);
+
+    for (const taskId of args.tasks) {
+      for (const seed of args.seeds) {
+        console.log(`\n--- Running ${args.suite}:${taskId} seed=${seed} (${args.mode}) ---`);
+        const res = await runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed);
+        results.push(res);
+        console.log(
+          `Result ${args.suite}:${taskId} s=${seed} | status=${res.finalStatus} | ` +
+          `claimed=${res.publicClaimedSuccess} | offlineSR=${res.offlineSuccess} | ` +
+          `FCR=${res.falseCompletion} | rejects=${res.verifyRejections} | ` +
+          `decisions=${res.decisions} | wall=${res.wallSec}s | tok=${res.totalPromptTokens + res.totalCompletionTokens}`
+        );
+        // Save incremental progress after every episode
+        await fs.writeFile(path.join(armDir, `ep_t${taskId}_s${seed}.json`), JSON.stringify(res, null, 2));
+      }
+    }
+
+    const n = results.length;
+    const offlineSuccesses = results.filter((r) => r.offlineSuccess).length;
+    const claimedSuccesses = results.filter((r) => r.publicClaimedSuccess).length;
+    const falseCompletions = results.filter((r) => r.falseCompletion).length;
+    const totalRejects = results.reduce((s, r) => s + r.verifyRejections, 0);
+    const totalVerifyStateFails = results.reduce((s, r) => s + r.verifyStateFails, 0);
+    const totalJsonParseErrors = results.reduce((s, r) => s + r.jsonParseErrors, 0);
+    const recovered = results.filter((r) => r.recoveredAfterVerifyFail).length;
+
+    const summary = {
+      mode: args.mode,
+      suite: args.suite,
+      model: args.model,
+      episodes: n,
+      offlineSuccessCount: offlineSuccesses,
+      offlineSuccessRate: n ? Number((offlineSuccesses / n).toFixed(4)) : 0,
+      claimedSuccessCount: claimedSuccesses,
+      falseCompletionCount: falseCompletions,
+      falseCompletionRateOverClaimed: claimedSuccesses ? Number((falseCompletions / claimedSuccesses).toFixed(4)) : 0,
+      falseCompletionRateOverAll: n ? Number((falseCompletions / n).toFixed(4)) : 0,
+      totalVerifyRejections: totalRejects,
+      totalVerifyStateFails,
+      totalJsonParseErrors,
+      recoveredAfterVerifyFailCount: recovered,
+      avgDecisions: n ? Number((results.reduce((s, r) => s + r.decisions, 0) / n).toFixed(2)) : 0,
+      avgWallSec: n ? Number((results.reduce((s, r) => s + r.wallSec, 0) / n).toFixed(2)) : 0,
+      avgLlmSec: n ? Number((results.reduce((s, r) => s + r.avgLlmSec, 0) / n).toFixed(2)) : 0,
+      avgTotalTokens: n ? Math.round(results.reduce((s, r) => s + r.totalPromptTokens + r.totalCompletionTokens, 0) / n) : 0,
+      episodesSummary: results.map(({ trace, ...rest }) => rest),
+    };
+    await fs.writeFile(path.join(armDir, "summary.json"), JSON.stringify(summary, null, 2));
+    console.log("\n=== SUMMARY ===\n" + JSON.stringify(summary, null, 2));
+  } finally {
+    child.kill();
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

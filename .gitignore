@@ -74,3 +74,6 @@ research/**/*.physical-trial-source
 
 # Isolated Thor local vLLM environment
 /.venv-vllm/
+
+# Isolated Thor LIBERO benchmark environment
+/.venv-libero/

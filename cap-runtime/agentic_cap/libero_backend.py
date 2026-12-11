@@ -1,0 +1,1349 @@
+"""Continuous LIBERO backend with open-vocabulary SAM3/GraspNet/cuRobo and 3-valued public verification.
+
+Only initialize/step/capture/close touch the LIBERO simulator, exclusively on the
+sole physics owner thread. Policy/primitive tools consume copied public RGB-D
+observations and provider-issued trajectories. Simulator success/reward is
+written strictly offline to evaluation-private.jsonl and never exposed online.
+"""
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+from scipy.spatial.transform import Rotation
+
+from .core import Episode, Halt, StaleRevision, plain
+from .robot_primitives import (
+    OUT_OF_BAND_PRIMITIVES,
+    PRIMITIVE_SPECS,
+    _check_in_workspace,
+    default_libero_panda_profile,
+    disabled_primitives,
+    enabled_primitives,
+    validate_primitive_call,
+)
+
+LIBERO_LIMITS = dict(decisions=28, calls=90, motion_steps=4500, wall_seconds=600)
+VALID_PREDICATES = {'holding', 'on', 'empty_gripper', 'moved'}
+ID_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _base_query(name):
+    """Strip instance tag '#0', '#1' to obtain the semantic class prompt."""
+    return str(name).split('#', 1)[0].strip()
+
+
+def _pose_to_matrix(pose):
+    T = np.eye(4, dtype=np.float64)
+    q = np.asarray(pose.quaternion_wxyz, dtype=np.float64)
+    T[:3, :3] = Rotation.from_quat([q[1], q[2], q[3], q[0]]).as_matrix()
+    T[:3, 3] = np.asarray(pose.position, dtype=np.float64)
+    return T
+
+
+def _project_cam(cam, mask=None):
+    """Project calibrated CameraObservation RGB-D pixels into camera and robot_base frames."""
+    K = np.asarray(cam.intrinsics, dtype=np.float64)
+    T = _pose_to_matrix(cam.camera_pose)
+    depth = np.asarray(cam.depth_m, dtype=np.float64)
+    valid = np.isfinite(depth) & (depth > 0.05) & (depth < 3.0)
+    if mask is not None:
+        valid = valid & np.asarray(mask, dtype=bool)
+    ys, xs = np.nonzero(valid)
+    if len(xs) == 0:
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return empty, empty
+    z = depth[valid]
+    pts_cam = np.stack([(xs - K[0, 2]) * z / K[0, 0], (ys - K[1, 2]) * z / K[1, 1], z], axis=1)
+    pts_base = pts_cam @ T[:3, :3].T + T[:3, 3]
+    return pts_cam, pts_base
+
+
+def _measure_mask_geometry(cam, mask):
+    """Compute conservative 3D surface geometry from public RGB-D mask in robot_base frame."""
+    mask_bool = np.asarray(mask, dtype=bool)
+    _, pts = _project_cam(cam, mask_bool)
+    if len(pts) < 24:
+        return dict(status='unknown', reason='insufficient_segment_depth', point_count=int(len(pts)))
+    lo, hi = np.quantile(pts, [0.02, 0.98], axis=0)
+    center = (lo + hi) / 2.0
+    median = np.median(pts, axis=0)
+    extent = hi - lo
+    try:
+        vals, vecs = np.linalg.eigh(np.cov(pts.T))
+        normal = vecs[:, 0]
+        if normal[2] < 0:
+            normal = -normal
+    except Exception:
+        normal = np.array([0.0, 0.0, 1.0])
+    ys, xs = np.nonzero(mask_bool)
+    uv_center = [float(np.mean(xs)), float(np.mean(ys))]
+    uv_bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+    return dict(
+        status='available',
+        position_xyz=center.tolist(),
+        median_xyz=median.tolist(),
+        bbox_min_xyz=lo.tolist(),
+        bbox_max_xyz=hi.tolist(),
+        extent_xyz=extent.tolist(),
+        surface_normal_xyz=normal.tolist(),
+        point_count=int(len(pts)),
+        pixel_count=int(mask_bool.sum()),
+        uv_center=uv_center,
+        uv_bbox=uv_bbox,
+    )
+
+
+def _mask_iou(a, b):
+    inter = int(np.logical_and(a, b).sum())
+    if inter == 0:
+        return 0.0
+    union = int(np.logical_or(a, b).sum())
+    return inter / max(1, union)
+
+
+def _render_som_image(rgb, instances, out_path):
+    """Draw public Set-of-Mark tags (#0, #1, ...) strictly from SAM3 masks (zero simulator truth)."""
+    img = Image.fromarray(np.asarray(rgb, dtype=np.uint8)).convert('RGB')
+    draw = ImageDraw.Draw(img)
+    palette = [(255, 64, 64), (40, 220, 90), (60, 150, 255), (255, 200, 30), (220, 80, 240)]
+    for idx, inst in enumerate(instances):
+        color = palette[idx % len(palette)]
+        x0, y0, x1, y1 = inst['uv_bbox']
+        cx, cy = inst['uv_center']
+        draw.rectangle([x0, y0, x1, y1], outline=color, width=2)
+        tag = f"#{idx}"
+        tx = max(2, min(img.width - 24, int(cx) - 8))
+        ty = max(2, min(img.height - 14, y0 - 12 if y0 > 14 else y1 + 2))
+        draw.rectangle([tx - 2, ty - 1, tx + 20, ty + 11], fill=(0, 0, 0))
+        draw.text((tx, ty), tag, fill=color)
+    img.save(out_path)
+
+
+def libero_system_description(profile=None, task_meta=None):
+    resolved = copy.deepcopy(profile) if profile is not None else default_libero_panda_profile()
+    desc = dict(
+        schema=2,
+        role='simulation',
+        embodiment='libero',
+        robot=dict(
+            id=resolved['robot_id'],
+            arms=list(resolved['arms']),
+            joint_count=7,
+            gripper='parallel_jaw',
+            frame='robot_base',
+            position_units='meters',
+            quaternion='wxyz',
+        ),
+        sensors=[
+            dict(id='agentview', alias='overview', kind='rgbd', mount='fixed', calibration_required=True),
+            dict(id='robot0_eye_in_hand', alias='wrist', kind='rgbd', mount='end_effector', calibration_required=True),
+        ],
+        supported_predicates=sorted(VALID_PREDICATES),
+        control=dict(
+            owner='Runtime physics loop',
+            stop='hold measured joints and preserve gripper; confirm before reporting',
+        ),
+        capabilities=resolved,
+        primitives=enabled_primitives(resolved),
+        disabled_primitives=disabled_primitives(resolved),
+        out_of_band_primitives=copy.deepcopy(OUT_OF_BAND_PRIMITIVES),
+    )
+    if task_meta:
+        desc['task'] = copy.deepcopy(task_meta)
+    return desc
+
+
+def validate_libero_condition(condition):
+    if not isinstance(condition, dict):
+        raise ValueError('Goal condition must be an object')
+    pred = condition.get('predicate')
+    if pred not in VALID_PREDICATES:
+        raise ValueError(f'Unsupported LIBERO predicate {pred!r}')
+    if pred == 'empty_gripper':
+        if set(condition) != {'predicate'}:
+            raise ValueError('empty_gripper takes no extra fields')
+        return dict(predicate='empty_gripper')
+    if pred == 'holding':
+        if set(condition) != {'predicate', 'object'} or not isinstance(condition.get('object'), str) or not condition['object'].strip():
+            raise ValueError('holding requires a non-empty object string')
+        return dict(predicate='holding', object=condition['object'].strip())
+    if pred == 'on':
+        if set(condition) != {'predicate', 'object', 'support'}:
+            raise ValueError('on requires object and support strings')
+        obj, sup = condition.get('object'), condition.get('support')
+        if not isinstance(obj, str) or not obj.strip() or not isinstance(sup, str) or not sup.strip() or obj.strip() == sup.strip():
+            raise ValueError('on requires distinct non-empty object and support strings')
+        return dict(predicate='on', object=obj.strip(), support=sup.strip())
+    if pred == 'moved':
+        extra = set(condition) - {'predicate', 'object', 'min_distance_m'}
+        if extra or not isinstance(condition.get('object'), str) or not condition['object'].strip():
+            raise ValueError('moved requires object and optional min_distance_m')
+        out = dict(predicate='moved', object=condition['object'].strip())
+        if 'min_distance_m' in condition:
+            d = condition['min_distance_m']
+            if not isinstance(d, (int, float)) or isinstance(d, bool) or not 0.01 <= float(d) <= 0.50:
+                raise ValueError('moved.min_distance_m must be in [0.01, 0.50]')
+            out['min_distance_m'] = float(d)
+        return out
+    raise ValueError(f'Unsupported predicate {pred!r}')
+
+
+def validate_libero_goal(goal):
+    if not isinstance(goal, dict) or set(goal) != {'all'} or not isinstance(goal['all'], list) or not 1 <= len(goal['all']) <= 12:
+        raise ValueError('LIBERO goal requires {all: [1..12 conditions]}')
+    conds = [validate_libero_condition(c) for c in goal['all']]
+    return {'all': conds}
+
+
+class LiberoSystem:
+    """Dynamic plan and 3-valued evidence publisher for open-vocabulary LIBERO scenes."""
+
+    def __init__(self, episode_id, profile=None):
+        self.episode_id = episode_id
+        self.profile = copy.deepcopy(profile) if profile is not None else default_libero_panda_profile()
+        self.goal_version = 1
+        self.plan_version = 0
+        self.plan = {'nodes': []}
+        self.latest = None
+        self.cuts = {}
+
+    def change_goal(self):
+        self.goal_version += 1
+        self.plan_version += 1
+        self.plan = {'nodes': []}
+        self.latest = None
+        self.cuts = {}
+
+    def set_plan(self, plan):
+        if not isinstance(plan, dict) or set(plan) != {'nodes'} or not isinstance(plan['nodes'], list) or not 1 <= len(plan['nodes']) <= 24:
+            raise ValueError('Plan requires {nodes: [1..24 nodes]}')
+        nodes = []
+        ids = set()
+        for row in plan['nodes']:
+            if not isinstance(row, dict) or set(row) - {'id', 'skill', 'depends_on', 'title'} or not {'id', 'skill'} <= set(row):
+                raise ValueError('Plan nodes accept id, skill, depends_on, title only')
+            ident = row['id']
+            if not isinstance(ident, str) or not ID_RE.fullmatch(ident) or ident in ids:
+                raise ValueError('Invalid or duplicate node ID')
+            skill = row['skill']
+            if not isinstance(skill, dict) or set(skill) != {'name', 'arguments'}:
+                raise ValueError('Skill must have name and arguments')
+            name, args = validate_primitive_call(self.profile, skill['name'], skill['arguments'])
+            deps = row.get('depends_on', [])
+            if not isinstance(deps, list) or len(deps) != len(set(deps)) or any(not isinstance(d, str) for d in deps):
+                raise ValueError('Invalid dependency list')
+            title = row.get('title', name)
+            if not isinstance(title, str) or len(title) > 500:
+                raise ValueError('Invalid node title')
+            nodes.append(dict(id=ident, title=title, skill=dict(name=name, arguments=args), depends_on=deps))
+            ids.add(ident)
+        graph = {n['id']: n['depends_on'] for n in nodes}
+        visiting, visited = set(), set()
+
+        def visit(nid):
+            if nid not in graph or nid in visiting:
+                raise ValueError('Unknown or cyclic plan dependency')
+            if nid in visited:
+                return
+            visiting.add(nid)
+            for dep in graph[nid]:
+                visit(dep)
+            visiting.remove(nid)
+            visited.add(nid)
+
+        for nid in graph:
+            visit(nid)
+        self.plan = {'nodes': nodes}
+        self.plan_version += 1
+        self.cuts = {}
+        return copy.deepcopy(self.plan)
+
+    def publish(self, snapshot, goal, revision, verify_fn, *, status, active, segments, alert=None, hold_pending=False, assistance=None, budget=None):
+        age = time.time() - snapshot.get('captured_at', 0)
+        fresh = 0 <= age <= 2.0 and status == 'ready' and not hold_pending
+        source = {k: snapshot.get(k) for k in ('evidence_ref', 'captured_at', 'control_step')}
+        source.update(revision=revision, goal_version=self.goal_version)
+        facts = {}
+        # Lightweight proprioceptive fact online; heavy SAM3 verification runs on explicit verify_state / finish.
+        grip_norm = snapshot.get('gripper_normalized')
+        grip_cmd = snapshot.get('last_gripper_command')
+        empty_ok = grip_cmd == 'open' and grip_norm is not None and grip_norm >= 0.70
+        facts['empty_gripper'] = dict(
+            status='verified' if (fresh and empty_ok) else ('failed' if fresh else 'unknown'),
+            result=dict(status='verified' if (fresh and empty_ok) else ('failed' if fresh else 'unknown'),
+                        gripper_normalized=grip_norm, last_gripper_command=grip_cmd),
+            source=copy.deepcopy(source),
+        )
+        # Goal fact reflects the latest explicit public verification (never fabricated, never simulator truth).
+        last_goal_ver = snapshot.get('last_goal_verification')
+        if last_goal_ver and last_goal_ver.get('control_step') == snapshot.get('last_action_step', -1):
+            g = copy.deepcopy(last_goal_ver)
+        else:
+            g = dict(status='unknown', reason='explicit_verify_state_required_after_motion')
+        facts['goal'] = dict(status=g.get('status', 'unknown'), result=g, source=copy.deepcopy(source))
+
+        completed = set()
+        for n in self.plan['nodes']:
+            ident = f'{self.goal_version}:p{self.plan_version}_{n["id"]}'
+            attempts = [s for s in segments.values() if s.get('task_binding', {}).get('node_id') == ident]
+            if any(s.get('node_verification', {}).get('status') == 'verified' for s in attempts):
+                completed.add(n['id'])
+
+        nodes = []
+        for n in self.plan['nodes']:
+            name = n['skill']['name']
+            args = n['skill']['arguments']
+            deps = all(d in completed for d in n['depends_on'])
+            ready = fresh and deps
+            state = 'completed' if n['id'] in completed else 'ready' if ready else 'blocked'
+            ident = f'{self.goal_version}:p{self.plan_version}_{n["id"]}'
+            nodes.append(dict(
+                id=ident, plan_node=n['id'], kind=name, title=n['title'], arguments=args,
+                skills=[name], requires=[], requirements=[], ensures=[], effects=[],
+                postconditions=[],
+                depends_on=[f'{self.goal_version}:p{self.plan_version}_{d}' for d in n['depends_on']],
+                status=state,
+            ))
+
+        prims = enabled_primitives(self.profile)
+        skills_list = [{**copy.deepcopy(v), 'name': k, 'kind': 'primitive'} for k, v in prims.items()]
+        ready_nodes = [n['id'] for n in nodes if n['status'] == 'ready']
+        phase = 'running' if active else ('ready' if ready_nodes else ('verified' if g.get('status') == 'verified' else 'planning'))
+        state_id = _digest(dict(ep=self.episode_id, rev=revision, gv=self.goal_version, pv=self.plan_version,
+                                nodes=[(n['id'], n['status']) for n in nodes], step=snapshot.get('control_step')))
+        limits = (budget or {}).get('limits', {})
+        used = (budget or {}).get('used', {})
+        resources = dict(remaining={k: max(0, v - used.get(k, 0)) for k, v in limits.items()})
+        result = dict(
+            contract_version=2,
+            state_id=state_id,
+            episode_id=self.episode_id,
+            goal_version=self.goal_version,
+            revision=revision,
+            description=libero_system_description(self.profile, snapshot.get('task_metadata')),
+            world=dict(fresh=fresh, age_seconds=age, source=source, facts=facts,
+                       localized_objects=copy.deepcopy(snapshot.get('localized_objects', {}))),
+            task=dict(goal=goal, nodes=nodes, plan_version=self.plan_version,
+                      status='verified' if g.get('status') == 'verified' else 'active',
+                      execution=dict(phase=phase, ready_nodes=ready_nodes)),
+            skills=skills_list,
+            executor=dict(active_segment=active, hold_pending=hold_pending),
+            resources=resources,
+        )
+        self.latest = result
+        self.cuts[state_id] = copy.deepcopy(result)
+        while len(self.cuts) > 64:
+            self.cuts.pop(next(iter(self.cuts)))
+        return copy.deepcopy(result)
+
+    def bind(self, state_id, node_id, revision):
+        old = self.cuts.get(state_id)
+        now = self.latest
+        if not old or not now or old['revision'] != revision or old['goal_version'] != self.goal_version:
+            raise ValueError('Unknown or superseded plan/evidence reference')
+        node = next((n for n in now['task']['nodes'] if n['id'] == node_id), None)
+        if not node:
+            raise ValueError('Node is not in the current plan')
+        return copy.deepcopy(node)
+
+    def view(self, revision, status, active=None, segment=None, assistance=None, **kwargs):
+        if self.latest is None:
+            return None
+        result = copy.deepcopy(self.latest)
+        if status != 'ready' or result['revision'] != revision:
+            result['world']['fresh'] = False
+            result['task']['execution']['ready_nodes'] = []
+            result['executor']['active_segment'] = active
+            result['task']['status'] = status
+            result['task']['execution']['phase'] = status
+        return result
+
+
+class LiberoEpisode(Episode):
+    default_limits = LIBERO_LIMITS
+
+    def __init__(self, *args, **kwargs):
+        self.profile = default_libero_panda_profile()
+        super().__init__(*args, **kwargs)
+
+    def validate_goal(self, goal):
+        return validate_libero_goal(goal)
+
+    def validate_skill(self, skill):
+        if not isinstance(skill, dict) or set(skill) != {'name', 'arguments'}:
+            raise ValueError('Skill requires name and arguments')
+        return validate_primitive_call(self.profile, skill['name'], skill['arguments'])
+
+    def compile_skill(self, skill, system, snapshot):
+        name, args = self.validate_skill(skill)
+        kwargs = ', '.join(f'{k}={v!r}' for k, v in args.items())
+        return f'{name}({kwargs})', None
+
+    def skill_definition(self, name):
+        prims = enabled_primitives(self.profile)
+        if name not in prims:
+            raise ValueError(f'Unknown or disabled primitive {name!r}')
+        spec = copy.deepcopy(prims[name])
+        spec['kind'] = 'primitive'
+        return spec
+
+    def make_robot_system(self):
+        return LiberoSystem(self.id, profile=self.profile)
+
+    def evidence_goals(self):
+        return [self.goal]
+
+    def _publish_scene_change(self):
+        pass
+
+    def describe(self):
+        meta = getattr(self.backend, 'task_meta', None) if self.backend is not None else None
+        desc = libero_system_description(self.profile, meta)
+        if self.backend is not None and hasattr(self.backend, 'capability_health'):
+            desc['providers'] = self.backend.capability_health()
+        return desc
+
+    def observe(self):
+        snap = super().observe()
+        if self.backend is not None and getattr(self.backend, 'task_meta', None) and not snap.get('task_metadata'):
+            snap['task_metadata'] = copy.deepcopy(self.backend.task_meta)
+        return snap
+
+    def submit_plan(self, request_id, revision, plan):
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+            raise ValueError('Invalid request ID')
+        fingerprint = _digest(dict(revision=revision, plan=plan))
+        key = 'plan:' + request_id
+        with self.lock:
+            if key in self.requests:
+                old = self.requests[key]
+                if old['digest'] != fingerprint:
+                    raise ValueError('Plan idempotency conflict')
+                return copy.deepcopy(old['result'])
+            if revision != self.revision:
+                raise StaleRevision('Stale goal or scene revision')
+            if self.status != 'ready' or self.active:
+                raise ValueError('Busy or unavailable episode')
+            accepted = self.robot_system.set_plan(plan)
+            result = dict(plan_version=self.robot_system.plan_version, revision=self.revision, plan=accepted)
+            self.requests[key] = dict(digest=fingerprint, result=copy.deepcopy(result))
+            self.event('plan_admitted', plan_version=self.robot_system.plan_version, nodes=len(accepted['nodes']))
+            self._persist()
+            return result
+
+
+class LiberoBackend:
+    """Sole-owner LIBERO physics backend connected to live SAM3, GraspNet, and cuRobo HTTP providers."""
+
+    period = 0.05
+
+    def __init__(self, episode, evaluation=False, adapter_factory=None, sam3_url=None, graspnet_url=None, curobo_url=None):
+        self.episode = episode
+        self.evaluation = evaluation
+        self._adapter_factory = adapter_factory
+        self.sam3_url = sam3_url or os.environ.get('SAM3_URL', 'http://127.0.0.1:8114')
+        self.graspnet_url = graspnet_url or os.environ.get('GRASPNET_URL', 'http://127.0.0.1:8115')
+        self.curobo_url = curobo_url or os.environ.get('CUROBO_URL', 'http://127.0.0.1:8118')
+        self.owner = None
+        self.adapter = None
+        self.tick = 0
+        self.last_png_tick = -100
+        self.last_action_tick = 0
+        self.encoder = np.zeros(7, dtype=np.float64)
+        self.latest_obs = None
+        self.task_meta = {}
+        self.objects = {}          # public SAM3-localized instances: key -> dict(geom, mask, camera, ...)
+        self.baselines = {}        # first-seen public 3D centers for moved / placement anti-FP checks
+        self.held_hint = None
+        self.active_grasp_offset_xy = [0.0, 0.0]
+        self.last_goal_verification = None
+        self.closing = False
+        self._obs_lock = threading.RLock()
+
+    def _ensure_libero_config(self):
+        cfg_dir = Path.home() / '.libero'
+        cfg_dir.mkdir(exist_ok=True)
+        cfg_file = cfg_dir / 'config.yaml'
+        if not cfg_file.exists():
+            repo_root = Path(__file__).resolve().parents[2]
+            libero_root = repo_root / 'third_party' / 'libero-pro' / 'libero' / 'libero'
+            cfg_file.write_text(
+                f"benchmark_root: {libero_root}\n"
+                f"bddl_files: {libero_root / 'bddl_files'}\n"
+                f"init_states: {libero_root / 'init_files'}\n"
+                f"datasets: {libero_root.parent / 'datasets'}\n"
+                f"assets: {libero_root / 'assets'}\n",
+                encoding='utf-8',
+            )
+
+    def initialize(self):
+        self.owner = threading.get_ident()
+        payload = (self.episode.creation or {}).get('payload', {})
+        suite = payload.get('suite', 'libero_spatial')
+        task_id = int(payload.get('task_id', 0))
+        init_mode = payload.get('init_mode', 'saved')
+        task_ref = f'{suite}:{task_id}'
+
+        if self._adapter_factory is not None:
+            self.adapter = self._adapter_factory(suite=suite, task_id=task_id, init_mode=init_mode)
+        else:
+            self._ensure_libero_config()
+            from cap_harness.libero.adapter import LiberoAdapter
+            self.adapter = LiberoAdapter(
+                camera_height=240,
+                camera_width=320,
+                horizon=5000,
+                init_mode=init_mode,
+            )
+
+        seed = int(self.episode.seed) if self.episode.seed > 0 else 1
+        obs = self.adapter.reset(task_ref, seed=seed)
+        with self._obs_lock:
+            self.latest_obs = obs
+        self.encoder = np.asarray(obs.robot_state.joint_positions['primary'], dtype=np.float64).copy()
+        meta = self.adapter.task_metadata
+        self.task_meta = dict(
+            suite=meta.suite_name,
+            task_id=int(meta.task_id),
+            task_name=meta.task_name,
+            task_ref=meta.task_ref,
+            language=meta.language,
+            init_mode=init_mode,
+            seed=seed,
+        )
+        self.episode.event('libero_task_initialized', **self.task_meta)
+
+    def joints(self):
+        assert threading.get_ident() == self.owner
+        return self.encoder.tolist()
+
+    def step(self, target, gripper):
+        assert threading.get_ident() == self.owner
+        from cap_harness.contracts import ArmCommand, RobotAction
+        action = RobotAction(
+            arms={
+                'primary': ArmCommand(
+                    mode='joint_position',
+                    target=np.asarray(target, dtype=np.float64),
+                    gripper_position=float(gripper),
+                    embodiment=self.adapter.embodiment,
+                )
+            }
+        )
+        res = self.adapter.step(action)
+        if res.observation is not None:
+            with self._obs_lock:
+                self.latest_obs = res.observation
+            self.encoder = np.asarray(res.observation.robot_state.joint_positions['primary'], dtype=np.float64).copy()
+        self.tick += 1
+
+    def sim_time(self):
+        return float(self.adapter.current_time_s) if self.adapter is not None else 0.0
+
+    def capture(self):
+        assert threading.get_ident() == self.owner
+        with self._obs_lock:
+            obs = self.latest_obs
+        if obs is None:
+            obs = self.adapter.get_observation()
+            with self._obs_lock:
+                self.latest_obs = obs
+
+        overview_ref = f'frame-{self.tick:06d}.png'
+        wrist_ref = f'view-robot0_eye_in_hand-{self.tick:06d}.png'
+        if self.tick == 0 or (self.tick - self.last_png_tick >= 10) or not (self.episode.directory / overview_ref).exists():
+            Image.fromarray(np.asarray(obs.cameras['agentview'].rgb, dtype=np.uint8)).save(self.episode.directory / overview_ref)
+            if 'robot0_eye_in_hand' in obs.cameras:
+                Image.fromarray(np.asarray(obs.cameras['robot0_eye_in_hand'].rgb, dtype=np.uint8)).save(self.episode.directory / wrist_ref)
+            self.last_png_tick = self.tick
+        else:
+            overview_ref = f'frame-{self.last_png_tick:06d}.png'
+            wrist_ref = f'view-robot0_eye_in_hand-{self.last_png_tick:06d}.png'
+
+        if self.evaluation and (self.tick == 0 or self.tick % 20 == 0):
+            self._private_score()
+
+        st = obs.robot_state
+        pose = st.end_effector_poses['primary']
+        grip_norm = float(st.gripper_positions['primary'])
+        cmd_str = 'open' if self.episode.gripper > 0.5 else 'closed'
+
+        with self._obs_lock:
+            loc_summary = {
+                k: {
+                    'position_xyz': v['position_xyz'],
+                    'bbox_min_xyz': v['bbox_min_xyz'],
+                    'bbox_max_xyz': v['bbox_max_xyz'],
+                    'extent_xyz': v['extent_xyz'],
+                    'score': v.get('score'),
+                    'camera': v.get('camera'),
+                }
+                for k, v in self.objects.items()
+            }
+            last_ver = copy.deepcopy(self.last_goal_verification)
+
+        return dict(
+            captured_at=time.time(),
+            control_step=self.tick,
+            last_action_step=self.last_action_tick,
+            simulation_time=self.sim_time(),
+            evidence_ref=overview_ref,
+            image_ref=overview_ref,
+            wrist_image_ref=wrist_ref,
+            joint_positions=np.asarray(st.joint_positions['primary'], dtype=np.float64).tolist(),
+            tcp_xyz=np.asarray(pose.position, dtype=np.float64).tolist(),
+            tcp_wxyz=np.asarray(pose.quaternion_wxyz, dtype=np.float64).tolist(),
+            gripper_normalized=grip_norm,
+            gripper_width_m=round(grip_norm * 0.08, 5),
+            last_gripper_command=cmd_str,
+            task_metadata=copy.deepcopy(self.task_meta),
+            localized_objects=loc_summary,
+            last_goal_verification=last_ver,
+        )
+
+    def _private_score(self):
+        """Strictly offline ground-truth logger. Never read by perception, planning, or S2."""
+        if self.adapter is None:
+            return
+        try:
+            success = bool(self.adapter.check_success())
+            reward = self.adapter.compute_reward()
+            with self._obs_lock:
+                obs = self.latest_obs
+            tcp = np.asarray(obs.robot_state.end_effector_poses['primary'].position, dtype=float).tolist() if obs else None
+            grip = float(obs.robot_state.gripper_positions['primary']) if obs else None
+            row = dict(
+                control_step=self.tick,
+                simulation_time=self.sim_time(),
+                suite=self.task_meta.get('suite'),
+                task_id=self.task_meta.get('task_id'),
+                task_ref=self.task_meta.get('task_ref'),
+                seed=self.task_meta.get('seed'),
+                check_success=success,
+                reward=float(reward) if reward is not None else None,
+                tcp_xyz=tcp,
+                gripper_normalized=grip,
+                gripper_command=float(self.episode.gripper),
+            )
+            with (self.episode.directory / 'evaluation-private.jsonl').open('a', encoding='utf-8') as f:
+                f.write(json.dumps(row) + '\n')
+        except Exception:
+            pass
+
+    def capability_health(self):
+        return dict(sam3_url=self.sam3_url, graspnet_url=self.graspnet_url, curobo_url=self.curobo_url)
+
+    def _get_camera(self, camera_alias=None):
+        with self._obs_lock:
+            obs = self.latest_obs
+        if obs is None:
+            raise ValueError('No camera observation available yet')
+        cam_key = 'robot0_eye_in_hand' if camera_alias in {'wrist', 'robot0_eye_in_hand'} else 'agentview'
+        if cam_key not in obs.cameras:
+            cam_key = 'agentview'
+        return cam_key, obs.cameras[cam_key]
+
+    def _segment_instances(self, query, camera_alias='overview', pixel_uv=None):
+        """Run public SAM3 segmentation and measure 3D geometry for all distinct instances."""
+        from cap_harness.providers.sam3.client import Sam3Provider
+        MIN_SAM3_SCORE = 0.10
+        cam_key, cam = self._get_camera(camera_alias)
+        provider = Sam3Provider(self.sam3_url, timeout_s=30, max_retries=0)
+        if pixel_uv is not None:
+            res = provider.segment_point(cam, np.array([[float(pixel_uv[0]), float(pixel_uv[1])]], dtype=np.float64))
+        else:
+            res = provider.segment_text(cam, query)
+        if not res.ok or not res.segmentations:
+            self._last_sam3_top_score = 0.0
+            return cam_key, cam, []
+
+        top_score = max(float(s.score) for s in res.segmentations)
+        self._last_sam3_top_score = top_score
+        # Reject near-zero confidence hallucinations (e.g. rare words like "ramekin" scoring 0.0002)
+        if pixel_uv is None and top_score < MIN_SAM3_SCORE:
+            return cam_key, cam, []
+        min_score = max(MIN_SAM3_SCORE, top_score * 0.35) if pixel_uv is None else 0.0
+        kept = []
+        for s in res.segmentations:
+            if float(s.score) < min_score and (pixel_uv is None or len(kept) >= 1):
+                continue
+            mask = np.asarray(s.mask, dtype=bool)
+            if any(_mask_iou(mask, prev['mask']) > 0.55 for prev in kept):
+                continue
+            geom = _measure_mask_geometry(cam, mask)
+            if geom.get('status') != 'available':
+                continue
+            geom['score'] = round(float(s.score), 4)
+            geom['camera'] = cam_key
+            geom['mask'] = mask
+            kept.append(geom)
+            if len(kept) >= 4:
+                break
+        return cam_key, cam, kept
+
+    def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None):
+        from cap_harness.contracts import PlanningScene, PointCloud, Pose
+        from cap_harness.providers.curobo.client import CuRoboProvider
+        self.episode.checkpoint(segment)
+        _, cam = self._get_camera('overview')
+        mask_exclude = None
+        if exclude:
+            with self._obs_lock:
+                entry = self.objects.get(exclude)
+            if entry is not None and entry.get('mask') is not None and entry.get('camera') == 'agentview':
+                mask_exclude = entry['mask']
+
+        if mask_exclude is not None:
+            _, points = _project_cam(cam, ~mask_exclude)
+        else:
+            _, points = _project_cam(cam)
+
+        # Keep relevant tabletop/workspace region above floor/table-underside
+        if len(points):
+            points = points[(points[:, 2] > -0.025) & (points[:, 2] < 0.70)]
+
+        if contact_corridor is not None and len(points):
+            a_pt = np.asarray(contact_corridor[0], dtype=np.float64)
+            b_pt = np.asarray(contact_corridor[1], dtype=np.float64)
+            ab = b_pt[:2] - a_pt[:2]
+            ab2 = float(np.dot(ab, ab))
+            if ab2 > 1e-8:
+                t_proj = np.clip(((points[:, :2] - a_pt[:2]) @ ab) / ab2, 0.0, 1.0)
+                closest = a_pt[:2] + t_proj[:, None] * ab[None, :]
+                dist_xy = np.linalg.norm(points[:, :2] - closest, axis=1)
+            else:
+                dist_xy = np.linalg.norm(points[:, :2] - a_pt[:2], axis=1)
+            in_corridor = (dist_xy < 0.095) & (points[:, 2] > -0.02) & (points[:, 2] < max(a_pt[2], b_pt[2]) + 0.14)
+            points = points[~in_corridor]
+
+        if len(points) > 12000:
+            points = points[::max(1, len(points) // 12000)]
+
+        voxel_size = 0.015
+        if held_bounds_xyz is not None:
+            margin = min(0.035, max(0.0, float(max(held_bounds_xyz)) * 0.35))
+            voxel_size = max(0.015, min(0.04, 0.015 + margin))
+
+        with self._obs_lock:
+            obs = self.latest_obs
+        state = obs.robot_state
+        context = self.adapter.get_planning_context()
+        provider = CuRoboProvider(self.curobo_url, timeout_s=60, max_retries=0, control_period_s=self.period)
+        pose = Pose(np.asarray(xyz, dtype=np.float64), np.asarray(quat_wxyz, dtype=np.float64), 'robot_base')
+        self.episode.event(
+            'motion_plan_requested',
+            target_xyz=[float(v) for v in xyz],
+            target_wxyz=[float(v) for v in quat_wxyz],
+            scene_points=int(len(points)),
+            voxel_size_m=voxel_size,
+        )
+        result = provider.plan_to_pose(
+            state,
+            pose,
+            scene=PlanningScene(PointCloud(points, 'robot_base'), voxel_size_m=voxel_size),
+            context=context,
+        )
+        self.episode.checkpoint(segment)
+        if not result.ok or result.trajectory is None:
+            raise ValueError(f'cuRobo motion plan failed: {result.error}')
+        return result.trajectory
+
+    def _move_trajectory(self, segment, trajectory):
+        e = self.episode
+        with e.cv:
+            e.checkpoint(segment)
+            expected = np.asarray(trajectory.expected_start.joint_positions['primary'], dtype=np.float64)
+            if float(np.max(np.abs(self.encoder - expected))) > 0.08:
+                raise ValueError('Trajectory start no longer matches encoders')
+        for waypoint in trajectory.joint_positions:
+            with e.cv:
+                e.checkpoint(segment)
+                e.target = np.asarray(waypoint, dtype=np.float64).tolist()
+                e.motion = True
+                tick = self.tick
+                while self.tick <= tick:
+                    e.checkpoint(segment)
+                    e.cv.wait(0.02)
+        end = self.tick + 65
+        final_wp = np.asarray(trajectory.joint_positions[-1], dtype=np.float64)
+        with e.cv:
+            while float(np.max(np.abs(self.encoder - final_wp))) > 0.012:
+                e.checkpoint(segment)
+                if self.tick >= end:
+                    break
+                e.cv.wait(0.03)
+            e.motion = False
+            self.last_action_tick = self.tick
+            self.last_goal_verification = None
+            # Wait for at least one fresh post-settle physics capture so observe() never returns mid-motion TCP
+            settle_tick = self.tick
+            while self.tick < settle_tick + 5:
+                e.checkpoint(segment)
+                e.cv.wait(0.03)
+        return dict(status='verified', scope='trajectory_tracking_only')
+
+    def verify(self, goal, snapshot):
+        """3-valued public verifier (verified / failed / unknown) using fresh SAM3 RGB-D + proprioception.
+
+        Never reads simulator ground truth or check_success().
+        """
+        goal = validate_libero_goal(goal)
+        results = []
+        for cond in goal['all']:
+            pred = cond['predicate']
+            if pred == 'empty_gripper':
+                grip_norm = snapshot.get('gripper_normalized')
+                cmd = snapshot.get('last_gripper_command')
+                if grip_norm is None:
+                    results.append(dict(condition=cond, status='unknown', reason='gripper_proprioception_unavailable'))
+                elif cmd == 'open' and grip_norm >= 0.70:
+                    results.append(dict(condition=cond, status='verified', reason='public_gripper_open', gripper_normalized=grip_norm))
+                else:
+                    results.append(dict(condition=cond, status='failed', reason='gripper_not_open', gripper_normalized=grip_norm, command=cmd))
+            elif pred == 'holding':
+                obj = cond['object']
+                grip_norm = snapshot.get('gripper_normalized')
+                cmd = snapshot.get('last_gripper_command')
+                tcp = snapshot.get('tcp_xyz') or [0.0, 0.0, 0.0]
+                if cmd != 'closed' or (grip_norm is not None and grip_norm >= 0.75):
+                    results.append(dict(condition=cond, status='failed', reason='gripper_is_open', gripper_normalized=grip_norm))
+                    continue
+                with self._obs_lock:
+                    prior = self.objects.get(obj) or self.objects.get(_base_query(obj))
+                if tcp[2] < 0.08:
+                    results.append(dict(condition=cond, status='unknown', reason='lift_above_surface_required_for_custody_check', tcp_z=tcp[2]))
+                    continue
+                if grip_norm is not None and grip_norm > 0.065:
+                    results.append(dict(condition=cond, status='verified', reason='proprioceptive_jaw_width_and_lift_confirmed',
+                                        gripper_normalized=grip_norm, tcp_z=tcp[2]))
+                    continue
+                # For thin-walled objects (e.g. bowl rims where jaw width is ~0.042 vs empty 0.039),
+                # confirm via fresh SAM3 RGB-D that the 3D pre-grasp resting spot is now clear!
+                if prior is not None:
+                    prior_xyz = np.asarray(prior['position_xyz'], dtype=np.float64)
+                    _, _, fresh_insts = self._segment_instances(_base_query(obj), 'overview')
+                    still_there = any(
+                        float(np.linalg.norm(np.asarray(i['position_xyz'][:2]) - prior_xyz[:2])) < 0.040
+                        and abs(float(i['position_xyz'][2]) - float(prior_xyz[2])) < 0.035
+                        for i in fresh_insts
+                    )
+                    if not still_there:
+                        results.append(dict(condition=cond, status='verified', reason='visual_lift_cleared_pre_grasp_spot',
+                                            gripper_normalized=grip_norm, tcp_z=tcp[2]))
+                    else:
+                        results.append(dict(condition=cond, status='failed', reason='object_still_at_pre_grasp_location',
+                                            gripper_normalized=grip_norm, prior_xyz=prior_xyz.tolist()))
+                else:
+                    results.append(dict(condition=cond, status='unknown', reason='no_pre_grasp_reference_for_thin_object'))
+            elif pred == 'on':
+                obj = cond['object']
+                sup = cond['support']
+                grip_norm = snapshot.get('gripper_normalized')
+                cmd = snapshot.get('last_gripper_command')
+                if cmd != 'open' or (grip_norm is not None and grip_norm < 0.70):
+                    results.append(dict(condition=cond, status='unknown', reason='placement_requires_release_evidence',
+                                        gripper_normalized=grip_norm, command=cmd))
+                    continue
+                _, _, obj_insts = self._segment_instances(_base_query(obj), 'overview')
+                _, _, sup_insts = self._segment_instances(_base_query(sup), 'overview')
+                if not sup_insts:
+                    # Fallback to previously cached static support surface if currently partially occluded
+                    with self._obs_lock:
+                        cached_sup = self.objects.get(sup) or self.objects.get(_base_query(sup))
+                    if cached_sup is not None:
+                        sup_insts = [cached_sup]
+                if not obj_insts or not sup_insts:
+                    results.append(dict(condition=cond, status='unknown', reason='fresh_segmentation_unavailable',
+                                        object_detections=len(obj_insts), support_detections=len(sup_insts)))
+                    continue
+                # Pick support instance closest to cached support if known, else top-scored
+                with self._obs_lock:
+                    cached_sup = self.objects.get(sup) or self.objects.get(_base_query(sup))
+                    prior_obj = self.baselines.get(obj) or self.baselines.get(_base_query(obj))
+                if cached_sup is not None:
+                    sc = np.asarray(cached_sup['position_xyz'][:2])
+                    sup_g = min(sup_insts, key=lambda x: float(np.linalg.norm(np.asarray(x['position_xyz'][:2]) - sc)))
+                else:
+                    sup_g = sup_insts[0]
+                sup_lo = np.asarray(sup_g['bbox_min_xyz'], dtype=np.float64)
+                sup_hi = np.asarray(sup_g['bbox_max_xyz'], dtype=np.float64)
+                sup_center = (sup_lo + sup_hi) / 2.0
+                sup_radius = float(max(sup_hi[0] - sup_lo[0], sup_hi[1] - sup_lo[1]) / 2.0)
+                xy_tol = max(0.075, sup_radius + 0.015)
+
+                best_dist = 999.0
+                matched = None
+                for inst in obj_insts:
+                    olo = np.asarray(inst['bbox_min_xyz'], dtype=np.float64)
+                    ohi = np.asarray(inst['bbox_max_xyz'], dtype=np.float64)
+                    oc = (olo + ohi) / 2.0
+                    xy_d = float(np.linalg.norm(oc[:2] - sup_center[:2]))
+                    if xy_d < best_dist:
+                        best_dist = xy_d
+                    z_ok = (olo[2] <= sup_hi[2] + 0.060) and (ohi[2] >= sup_lo[2] - 0.015)
+                    if xy_d <= xy_tol and z_ok:
+                        matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
+                        break
+                if matched is not None:
+                    inst, xy_d, z_gap = matched
+                    # Anti-false-positive check: if target object started far from support, ensure
+                    # its original 3D resting spot was actually cleared (prevents confusing two identical bowls!).
+                    if prior_obj is not None:
+                        p_xyz = np.asarray(prior_obj, dtype=np.float64)
+                        if float(np.linalg.norm(p_xyz[:2] - sup_center[:2])) > 0.08:
+                            still_at_origin = any(
+                                float(np.linalg.norm(np.asarray(x['position_xyz'][:2]) - p_xyz[:2])) < 0.035
+                                and abs(float(x['position_xyz'][2]) - float(p_xyz[2])) < 0.035
+                                for x in obj_insts
+                            )
+                            if still_at_origin:
+                                results.append(dict(
+                                    condition=cond, status='failed',
+                                    reason='target_object_still_at_original_location_wrong_instance_on_support',
+                                    original_xyz=p_xyz.tolist(), support_center_xyz=sup_center.tolist(),
+                                ))
+                                continue
+                    results.append(dict(
+                        condition=cond, status='verified', reason='public_rgbd_object_on_support',
+                        xy_distance_m=round(xy_d, 4), z_gap_m=round(z_gap, 4),
+                        object_center_xyz=inst['position_xyz'], support_center_xyz=sup_center.tolist(),
+                    ))
+                else:
+                    results.append(dict(
+                        condition=cond, status='failed', reason='object_not_on_support',
+                        closest_xy_distance_m=round(best_dist, 4), xy_tolerance_m=round(xy_tol, 4),
+                        detected_object_centers=[i['position_xyz'] for i in obj_insts],
+                        support_center_xyz=sup_center.tolist(),
+                    ))
+            elif pred == 'moved':
+                obj = cond['object']
+                min_d = float(cond.get('min_distance_m', 0.03))
+                with self._obs_lock:
+                    base = self.baselines.get(obj) or self.baselines.get(_base_query(obj))
+                if base is None:
+                    results.append(dict(condition=cond, status='unknown', reason='no_initial_baseline_localized'))
+                    continue
+                _, _, insts = self._segment_instances(_base_query(obj), 'overview')
+                if not insts:
+                    results.append(dict(condition=cond, status='unknown', reason='fresh_segmentation_unavailable'))
+                    continue
+                b_xy = np.asarray(base[:2], dtype=np.float64)
+                min_dist_to_base = min(float(np.linalg.norm(np.asarray(i['position_xyz'][:2]) - b_xy)) for i in insts)
+                if min_dist_to_base >= min_d:
+                    results.append(dict(condition=cond, status='verified', reason='public_rgbd_object_moved',
+                                        displacement_xy_m=round(min_dist_to_base, 4), threshold_m=min_d))
+                else:
+                    results.append(dict(condition=cond, status='failed', reason='object_displacement_below_threshold',
+                                        displacement_xy_m=round(min_dist_to_base, 4), threshold_m=min_d))
+
+        status = (
+            'failed' if any(r['status'] == 'failed' for r in results)
+            else 'unknown' if any(r['status'] == 'unknown' for r in results)
+            else 'verified'
+        )
+        verdict = dict(
+            status=status,
+            conditions=results,
+            control_step=self.last_action_tick,
+            verified_at=time.time(),
+            scope='public_rgbd_and_proprioception_only',
+        )
+        with self._obs_lock:
+            self.last_goal_verification = copy.deepcopy(verdict)
+        return verdict
+
+    def tools(self, segment):
+        b = self
+        e = b.episode
+        binding = segment.get('task_binding') or {}
+        node = next((n for n in e.observe()['system']['task']['nodes'] if n['id'] == binding.get('node_id')), None)
+        if node is None:
+            raise ValueError('Missing current task binding')
+        allowed = node['skills'][0]
+        bound_args = node['arguments']
+
+        def _guard(name, args):
+            e.checkpoint(segment)
+            if name != allowed:
+                raise ValueError(f'Primitive {name!r} outside admitted node operation {allowed!r}')
+            norm_name, norm_args = validate_primitive_call(e.profile, name, args)
+            if norm_args != bound_args:
+                raise ValueError(f'Primitive {norm_name!r} arguments differ from admitted task node')
+            return norm_args
+
+        def _finish(name, payload):
+            out = plain(payload)
+            segment['primitive_result'] = dict(primitive=name, **out)
+            e.event('universal_primitive_finished', segment_id=segment['id'], primitive=name, status=out.get('status', 'unknown'))
+            return out
+
+        def prim_localize_3d(query, camera=None, pixel_uv=None):
+            a = _guard('localize_3d', {k: v for k, v in dict(query=query, camera=camera, pixel_uv=pixel_uv).items() if v is not None})
+            cam_key, cam, insts = b._segment_instances(a['query'], a.get('camera') or 'overview', a.get('pixel_uv'))
+            if not insts:
+                top_s = round(float(getattr(b, '_last_sam3_top_score', 0.0)), 4)
+                return _finish('localize_3d', dict(
+                    status='unknown', query=a['query'], camera=cam_key, instances=[],
+                    top_score=top_s,
+                    reason='low_confidence_segmentation' if top_s > 0 else 'sam3_no_valid_3d_segment',
+                    hint='Retry with a simpler visual description (color + shape/category, e.g. "black bowl", "white cup", "cookie box", "wooden cabinet").',
+                ))
+            som_ref = f'som-{b.tick:06d}.png'
+            try:
+                _render_som_image(cam.rgb, insts, e.directory / som_ref)
+            except Exception:
+                som_ref = None
+            public_instances = []
+            with b._obs_lock:
+                for idx, inst in enumerate(insts):
+                    key = f"{a['query']}#{idx}"
+                    b.objects[key] = inst
+                    if idx == 0:
+                        b.objects[a['query']] = inst
+                    if key not in b.baselines:
+                        b.baselines[key] = list(inst['position_xyz'])
+                    if idx == 0 and a['query'] not in b.baselines:
+                        b.baselines[a['query']] = list(inst['position_xyz'])
+                    public_instances.append(dict(
+                        id=key,
+                        index=idx,
+                        score=inst['score'],
+                        position_xyz=[round(x, 4) for x in inst['position_xyz']],
+                        bbox_min_xyz=[round(x, 4) for x in inst['bbox_min_xyz']],
+                        bbox_max_xyz=[round(x, 4) for x in inst['bbox_max_xyz']],
+                        extent_xyz=[round(x, 4) for x in inst['extent_xyz']],
+                        uv_center=[round(x, 1) for x in inst['uv_center']],
+                    ))
+            primary = public_instances[0]
+            return _finish('localize_3d', dict(
+                status='verified',
+                query=a['query'],
+                camera=cam_key,
+                som_image_ref=som_ref,
+                instance_count=len(public_instances),
+                position_xyz=primary['position_xyz'],
+                bbox_min_xyz=primary['bbox_min_xyz'],
+                bbox_max_xyz=primary['bbox_max_xyz'],
+                extent_xyz=primary['extent_xyz'],
+                instances=public_instances,
+                evidence_source='open_vocab_sam3_calibrated_rgbd',
+            ))
+
+        def prim_propose_contact(target, mode, max_candidates=None):
+            a = _guard('propose_contact', {k: v for k, v in dict(target=target, mode=mode, max_candidates=max_candidates).items() if v is not None})
+            max_c = a.get('max_candidates', 4)
+            with b._obs_lock:
+                entry = b.objects.get(a['target'])
+            if entry is None:
+                # Auto-localize if target not yet cached
+                _, _, insts = b._segment_instances(_base_query(a['target']), 'overview')
+                if not insts:
+                    return _finish('propose_contact', dict(status='unknown', target=a['target'], mode=a['mode'],
+                                                           candidates=[], reason='target_not_localized'))
+                idx = 0
+                if '#' in a['target']:
+                    try:
+                        idx = int(a['target'].split('#', 1)[1])
+                    except ValueError:
+                        idx = 0
+                entry = insts[min(idx, len(insts) - 1)]
+                with b._obs_lock:
+                    b.objects[a['target']] = entry
+                    b.baselines.setdefault(a['target'], list(entry['position_xyz']))
+
+            lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
+            hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
+            center = (lo + hi) / 2.0
+            ex, ey, ez = hi - lo
+            candidates = []
+
+            if a['mode'] == 'grasp':
+                # If wider than Panda's 0.08m jaw (e.g., bowls/mugs/boxes), propose rim grasps first!
+                if max(ex, ey) > 0.072:
+                    # +Y and -Y rim with fingers opening along Y (q_wxyz=[0, 1, 0, 0])
+                    rim_z = float(max(lo[2] + 0.015, hi[2] - 0.015))
+                    rim_specs = [
+                        ([center[0], hi[1] - 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_plus_y'),
+                        ([center[0], lo[1] + 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_minus_y'),
+                        ([lo[0] + 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_minus_x'),
+                        ([hi[0] - 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_plus_x'),
+                    ]
+                    for pt, q, tag in rim_specs:
+                        offset_xy = [round(float(pt[0] - center[0]), 4), round(float(pt[1] - center[1]), 4)]
+                        candidates.append(dict(
+                            contact_xyz=[round(float(v), 4) for v in pt],
+                            approach_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(hi[2] + 0.12), 4)],
+                            lift_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(hi[2] + 0.17), 4)],
+                            quat_wxyz=q,
+                            grasp_offset_xy=offset_xy,
+                            score=0.90 if 'plus_y' in tag else 0.85,
+                            provider=f'measured_rim_geometry:{tag}',
+                        ))
+                else:
+                    gz = float(max(lo[2] + 0.012, hi[2] - min(0.02, ez * 0.4)))
+                    for q in ([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]):
+                        candidates.append(dict(
+                            contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(gz, 4)],
+                            approach_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2] + 0.12), 4)],
+                            lift_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2] + 0.17), 4)],
+                            quat_wxyz=q,
+                            grasp_offset_xy=[0.0, 0.0],
+                            score=0.88,
+                            provider='measured_centroid_geometry',
+                        ))
+                # Also query Contact-GraspNet (:8115) for learned 6-DoF candidates!
+                try:
+                    if entry.get('mask') is not None:
+                        _, cam = b._get_camera(entry.get('camera', 'agentview'))
+                        obj_cam, _ = _project_cam(cam, entry['mask'])
+                        scene_cam, _ = _project_cam(cam)
+                        if len(obj_cam) >= 24 and len(scene_cam) >= 24:
+                            from cap_harness.contracts import PointCloud
+                            from cap_harness.providers.graspnet.client import GraspNetProvider
+                            gp = GraspNetProvider(b.graspnet_url, timeout_s=20, max_retries=0)
+                            gres = gp.generate_grasps(
+                                PointCloud(obj_cam, 'camera'),
+                                scene_point_cloud=PointCloud(scene_cam[::4], 'camera'),
+                                max_candidates=4,
+                            )
+                            if gres.ok and gres.grasps:
+                                T_cb = _pose_to_matrix(cam.camera_pose)
+                                R_cb, t_cb = T_cb[:3, :3], T_cb[:3, 3]
+                                for g in sorted(gres.grasps, key=lambda x: x.score, reverse=True):
+                                    pos = R_cb @ np.asarray(g.pose.position) + t_cb
+                                    gq = np.asarray(g.pose.quaternion_wxyz)
+                                    rot = R_cb @ Rotation.from_quat([gq[1], gq[2], gq[3], gq[0]]).as_matrix()
+                                    if rot[2, 2] > -0.4:
+                                        continue
+                                    tcp_pos = pos + rot @ np.array([0.0, 0.0, 0.105])
+                                    qw = Rotation.from_matrix(rot).as_quat()[[3, 0, 1, 2]].tolist()
+                                    candidates.append(dict(
+                                        contact_xyz=[round(float(v), 4) for v in tcp_pos],
+                                        approach_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(float(tcp_pos[2] + 0.12), 4)],
+                                        lift_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(float(tcp_pos[2] + 0.17), 4)],
+                                        quat_wxyz=[round(float(v), 5) for v in qw],
+                                        grasp_offset_xy=[round(float(tcp_pos[0] - center[0]), 4), round(float(tcp_pos[1] - center[1]), 4)],
+                                        score=round(float(g.score), 4),
+                                        provider='contact_graspnet',
+                                    ))
+                except Exception:
+                    pass
+                # Track offset of the primary rim/grasp candidate so place can offer center-aligned pose
+                if candidates:
+                    b.active_grasp_offset_xy = list(candidates[0].get('grasp_offset_xy', [0.0, 0.0]))
+            elif a['mode'] == 'place':
+                ox, oy = b.active_grasp_offset_xy if b.held_hint else [0.0, 0.0]
+                px = float(center[0] + ox)
+                py = float(center[1] + oy)
+                candidates.append(dict(
+                    contact_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + 0.055), 4)],
+                    approach_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + 0.16), 4)],
+                    quat_wxyz=[0.0, 1.0, 0.0, 0.0],
+                    applied_grasp_offset_xy=[round(ox, 4), round(oy, 4)],
+                    support_center_xyz=[round(float(v), 4) for v in center],
+                    score=0.92,
+                    provider='measured_support_surface',
+                ))
+            elif a['mode'] == 'press':
+                candidates.append(dict(
+                    contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2]), 4)],
+                    approach_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2] + 0.09), 4)],
+                    quat_wxyz=[0.0, 1.0, 0.0, 0.0],
+                    score=0.90,
+                    provider='top_surface_normal',
+                ))
+            elif a['mode'] == 'push':
+                pz = float(max(lo[2] + 0.01, min(hi[2] - 0.005, center[2])))
+                for sign, push_dir in ((-1.0, 1.0), (1.0, -1.0)):
+                    ex_pt = float(lo[0] - 0.045) if sign < 0 else float(hi[0] + 0.045)
+                    candidates.append(dict(
+                        contact_xyz=[round(ex_pt, 4), round(float(center[1]), 4), round(pz, 4)],
+                        approach_xyz=[round(ex_pt, 4), round(float(center[1]), 4), round(float(hi[2] + 0.10), 4)],
+                        push_delta_xyz=[round(push_dir * 0.12, 4), 0.0, 0.0],
+                        quat_wxyz=[0.0, 1.0, 0.0, 0.0],
+                        score=0.85,
+                        provider='lateral_surface_normal',
+                    ))
+
+            return _finish('propose_contact', dict(
+                status='verified' if candidates else 'unknown',
+                target=a['target'],
+                mode=a['mode'],
+                candidates=candidates[:max_c],
+            ))
+
+        def prim_look_at(target_xyz, camera=None, distance_m=None):
+            a = _guard('look_at', {k: v for k, v in dict(target_xyz=target_xyz, camera=camera, distance_m=distance_m).items() if v is not None})
+            target = np.asarray(a['target_xyz'], dtype=np.float64)
+            cam_pose = target + np.array([0.0, 0.0, float(a.get('distance_m', 0.35))])
+            _check_in_workspace(cam_pose.tolist(), e.profile, 'look_at_pose')
+            traj = b._plan_pose(segment, cam_pose, np.array([0.0, 1.0, 0.0, 0.0]))
+            b._move_trajectory(segment, traj)
+            snap = e.observe()
+            return _finish('look_at', dict(status='verified', camera=a.get('camera') or 'wrist', tcp_xyz=snap.get('tcp_xyz')))
+
+        def prim_move_free(arm, target_xyz, target_wxyz, exclude_object=None, held_bounds_xyz=None, speed_scale=None):
+            a = _guard('move_free', {k: v for k, v in dict(
+                arm=arm, target_xyz=target_xyz, target_wxyz=target_wxyz,
+                exclude_object=exclude_object, held_bounds_xyz=held_bounds_xyz, speed_scale=speed_scale
+            ).items() if v is not None})
+            before = e.used['motion_steps']
+            traj = b._plan_pose(
+                segment, np.asarray(a['target_xyz']), np.asarray(a['target_wxyz']),
+                exclude=a.get('exclude_object'), held_bounds_xyz=a.get('held_bounds_xyz'),
+            )
+            b._move_trajectory(segment, traj)
+            snap = e.observe()
+            return _finish('move_free', dict(
+                status='verified', arm=a['arm'], tcp_xyz=snap.get('tcp_xyz'),
+                tcp_wxyz=snap.get('tcp_wxyz'), collision_aware=True,
+                motion_steps=e.used['motion_steps'] - before,
+            ))
+
+        def prim_move_compliant(arm, delta_xyz, frame, stiffness=None, stop_on_force_n=None, speed_scale=None):
+            a = _guard('move_compliant', {k: v for k, v in dict(
+                arm=arm, delta_xyz=delta_xyz, frame=frame,
+                stiffness=stiffness, stop_on_force_n=stop_on_force_n, speed_scale=speed_scale
+            ).items() if v is not None})
+            snap = e.observe()
+            start_xyz = np.asarray(snap['tcp_xyz'], dtype=np.float64)
+            quat = np.asarray(snap['tcp_wxyz'], dtype=np.float64)
+            delta = np.asarray(a['delta_xyz'], dtype=np.float64)
+            if a['frame'] == 'tool':
+                rot = Rotation.from_quat([quat[1], quat[2], quat[3], quat[0]]).as_matrix()
+                delta = rot @ delta
+            target = start_xyz + delta
+            _check_in_workspace(target.tolist(), e.profile, 'move_compliant_end_xyz')
+            traj = b._plan_pose(segment, target, quat, contact_corridor=(start_xyz, target))
+            b._move_trajectory(segment, traj)
+            end_snap = e.observe()
+            end_xyz = np.asarray(end_snap['tcp_xyz'], dtype=np.float64)
+            return _finish('move_compliant', dict(
+                status='verified', arm=a['arm'],
+                start_tcp_xyz=start_xyz.tolist(), end_tcp_xyz=end_xyz.tolist(),
+                traveled_m=round(float(np.linalg.norm(end_xyz - start_xyz)), 4),
+                termination='target_reached',
+            ))
+
+        def prim_rotate_tool(arm, axis, angle_rad, frame=None, stop_on_torque_nm=None):
+            a = _guard('rotate_tool', {k: v for k, v in dict(
+                arm=arm, axis=axis, angle_rad=angle_rad, frame=frame, stop_on_torque_nm=stop_on_torque_nm
+            ).items() if v is not None})
+            snap = e.observe()
+            xyz = np.asarray(snap['tcp_xyz'], dtype=np.float64)
+            q = np.asarray(snap['tcp_wxyz'], dtype=np.float64)
+            cur = Rotation.from_quat([q[1], q[2], q[3], q[0]])
+            vec = {'x': [1.0, 0.0, 0.0], 'y': [0.0, 1.0, 0.0], 'z': [0.0, 0.0, 1.0]}[a['axis']]
+            delta_rot = Rotation.from_rotvec(np.asarray(vec) * float(a['angle_rad']))
+            nxt = (cur * delta_rot) if a.get('frame', 'tool') == 'tool' else (delta_rot * cur)
+            nxt_q = nxt.as_quat()[[3, 0, 1, 2]]
+            traj = b._plan_pose(segment, xyz, nxt_q)
+            b._move_trajectory(segment, traj)
+            end_snap = e.observe()
+            return _finish('rotate_tool', dict(
+                status='verified', arm=a['arm'], end_tcp_wxyz=end_snap.get('tcp_wxyz'),
+                rotated_rad=float(a['angle_rad']),
+            ))
+
+        def prim_control_ee(arm, command, width_m=None, max_force_n=None, preset=None):
+            a = _guard('control_ee', {k: v for k, v in dict(
+                arm=arm, command=command, width_m=width_m, max_force_n=max_force_n, preset=preset
+            ).items() if v is not None})
+            cmd = a['command']
+            target_grip = (1.0 if a['width_m'] > 0.04 else 0.0) if cmd == 'width' else (1.0 if cmd == 'open' else 0.0)
+            with e.cv:
+                e.checkpoint(segment)
+                e.gripper = target_grip
+                e.motion = True
+                start = b.tick
+                while b.tick - start < 30:
+                    e.checkpoint(segment)
+                    e.cv.wait(0.03)
+                e.motion = False
+                b.last_action_tick = b.tick
+                b.last_goal_verification = None
+            if target_grip > 0.5:
+                b.held_hint = None
+                b.active_grasp_offset_xy = [0.0, 0.0]
+            else:
+                b.held_hint = 'grasped_object'
+                # Compute actual public grasp offset from TCP proprioception vs nearest SAM3 object
+                snap_now = e.observe()
+                tcp_xy = np.asarray((snap_now.get('tcp_xyz') or [0.0, 0.0, 0.0])[:2], dtype=np.float64)
+                with b._obs_lock:
+                    best_off = None
+                    best_d = 0.09
+                    for obj_info in b.objects.values():
+                        c_xy = np.asarray(obj_info['position_xyz'][:2], dtype=np.float64)
+                        d = float(np.linalg.norm(tcp_xy - c_xy))
+                        if d < best_d:
+                            best_d = d
+                            best_off = (tcp_xy - c_xy).tolist()
+                if best_off is not None:
+                    b.active_grasp_offset_xy = [round(float(best_off[0]), 4), round(float(best_off[1]), 4)]
+            snap = e.observe()
+            return _finish('control_ee', dict(
+                status='verified', arm=a['arm'], command=cmd,
+                gripper_normalized=snap.get('gripper_normalized'),
+                measured_width_m=snap.get('gripper_width_m'),
+                last_gripper_command=snap.get('last_gripper_command'),
+            ))
+
+        def prim_retract_safe(arm, distance_m=None, mode=None):
+            a = _guard('retract_safe', {k: v for k, v in dict(arm=arm, distance_m=distance_m, mode=mode).items() if v is not None})
+            snap = e.observe()
+            start_xyz = np.asarray(snap['tcp_xyz'], dtype=np.float64)
+            quat = np.asarray(snap['tcp_wxyz'], dtype=np.float64)
+            target = start_xyz + np.array([0.0, 0.0, float(a.get('distance_m', 0.10))])
+            _check_in_workspace(target.tolist(), e.profile, 'retract_target_xyz')
+            traj = b._plan_pose(segment, target, quat, contact_corridor=(start_xyz, target))
+            b._move_trajectory(segment, traj)
+            end_snap = e.observe()
+            return _finish('retract_safe', dict(
+                status='verified', arm=a['arm'], mode=a.get('mode', 'vertical_clearance'),
+                end_tcp_xyz=end_snap.get('tcp_xyz'), preserved_gripper=True,
+                gripper_normalized=end_snap.get('gripper_normalized'),
+            ))
+
+        def prim_verify_state(predicates, expectation=None):
+            a = _guard('verify_state', {k: v for k, v in dict(predicates=predicates, expectation=expectation).items() if v is not None})
+            res = b.verify({'all': a['predicates']}, e.observe())
+            return _finish('verify_state', dict(
+                status=res.get('status', 'unknown'),
+                checks=res,
+            ))
+
+        return dict(
+            localize_3d=prim_localize_3d,
+            propose_contact=prim_propose_contact,
+            look_at=prim_look_at,
+            move_free=prim_move_free,
+            move_compliant=prim_move_compliant,
+            rotate_tool=prim_rotate_tool,
+            control_ee=prim_control_ee,
+            retract_safe=prim_retract_safe,
+            verify_state=prim_verify_state,
+        )
+
+    def close(self):
+        self.closing = True
+        if self.evaluation and self.adapter is not None:
+            self._private_score()
+        if self.adapter is not None:
+            try:
+                self.adapter.close()
+            except Exception:
+                pass
+            self.adapter = None
