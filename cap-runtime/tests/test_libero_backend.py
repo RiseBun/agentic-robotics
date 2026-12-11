@@ -364,6 +364,23 @@ class LiberoUnitTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_libero_skill_call(profile, 'execute_articulated_transaction', {'arm': 'primary', 'target': 'h', 'distance_m': 0.90})
 
+    def test_curation_preferred_grasp_rim_override(self):
+        class DummyEp:
+            id = 'ep_cur'
+            gripper = 1.0
+            directory = Path(tempfile.mkdtemp())
+
+        backend = LiberoBackend(DummyEp(), evaluation=False)
+        backend.preferred_grasp_rim = 'rim_minus_y'
+        bowl = {
+            'position_xyz': [0.74, -0.13, 0.18],
+            'bbox_min_xyz': [0.69, -0.18, 0.16],
+            'bbox_max_xyz': [0.79, -0.08, 0.204],
+            'extent_xyz': [0.10, 0.10, 0.044],
+        }
+        cands = backend._build_grasp_candidates('black bowl#1', bowl, max_candidates=4)
+        self.assertEqual(cands[0]['candidate_key'], 'black bowl#1:rim_minus_y')
+
 
 if __name__ == '__main__':
     unittest.main()

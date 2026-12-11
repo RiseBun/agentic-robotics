@@ -646,6 +646,12 @@ class LiberoBackend:
         self.active_grasp_quat_wxyz = [0.0, 1.0, 0.0, 0.0]
         self.failed_grasp_keys = set()
         self.last_goal_verification = None
+        self.record_dataset = False
+        self.dataset_img_size = 128
+        self.preferred_grasp_rim = None
+        self._traj_buf = []
+        self._last_rec_q = None
+        self._last_rec_grip = None
         self.closing = False
         self._obs_lock = threading.RLock()
 
@@ -671,6 +677,9 @@ class LiberoBackend:
         suite = payload.get('suite', 'libero_spatial')
         task_id = int(payload.get('task_id', 0))
         init_mode = payload.get('init_mode', 'saved')
+        self.record_dataset = bool(payload.get('record_dataset', os.environ.get('LIBERO_RECORD_DATASET', '0') == '1'))
+        self.dataset_img_size = int(payload.get('dataset_img_size', os.environ.get('LIBERO_DATASET_IMG_SIZE', '128')))
+        self.preferred_grasp_rim = payload.get('preferred_grasp_rim') or os.environ.get('LIBERO_GRASP_RIM') or None
         task_ref = f'{suite}:{task_id}'
 
         if self._adapter_factory is not None:
@@ -679,8 +688,8 @@ class LiberoBackend:
             self._ensure_libero_config()
             from cap_harness.libero.adapter import LiberoAdapter
             self.adapter = LiberoAdapter(
-                camera_height=int(payload.get('camera_height', 480)),
-                camera_width=int(payload.get('camera_width', 640)),
+                camera_height=int(payload.get('camera_height', os.environ.get('LIBERO_CAM_HEIGHT', '480'))),
+                camera_width=int(payload.get('camera_width', os.environ.get('LIBERO_CAM_WIDTH', '640'))),
                 horizon=20000,
                 init_mode=init_mode,
             )
@@ -709,6 +718,46 @@ class LiberoBackend:
     def step(self, target, gripper):
         assert threading.get_ident() == self.owner
         from cap_harness.contracts import ArmCommand, RobotAction
+        # Record pre-action observation + commanded action strictly during active motion (strips dead LLM/planning pauses!)
+        if self.record_dataset and getattr(self.episode, 'motion', False) and self.latest_obs is not None:
+            obs_pre = self.latest_obs
+            st_pre = obs_pre.robot_state
+            q_now = np.asarray(st_pre.joint_positions['primary'], dtype=np.float32)
+            grip_now = float(st_pre.gripper_positions['primary'])
+            moved = (
+                self._last_rec_q is None
+                or float(np.max(np.abs(q_now - self._last_rec_q))) > 1.5e-4
+                or abs(grip_now - (self._last_rec_grip or 0.0)) > 2.0e-3
+            )
+            if moved:
+                sz = self.dataset_img_size
+                ov_rgb = np.asarray(
+                    Image.fromarray(np.asarray(obs_pre.cameras['agentview'].rgb, dtype=np.uint8)).resize((sz, sz), Image.Resampling.BILINEAR),
+                    dtype=np.uint8,
+                )
+                if 'robot0_eye_in_hand' in obs_pre.cameras:
+                    wr_rgb = np.asarray(
+                        Image.fromarray(np.asarray(obs_pre.cameras['robot0_eye_in_hand'].rgb, dtype=np.uint8)).resize((sz, sz), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                else:
+                    wr_rgb = np.zeros_like(ov_rgb)
+                pose_pre = st_pre.end_effector_poses['primary']
+                self._traj_buf.append(dict(
+                    agentview_rgb=ov_rgb,
+                    wrist_rgb=wr_rgb,
+                    qpos=q_now.copy(),
+                    tcp_xyz=np.asarray(pose_pre.position, dtype=np.float32),
+                    tcp_wxyz=np.asarray(pose_pre.quaternion_wxyz, dtype=np.float32),
+                    gripper_pos=np.array([grip_now], dtype=np.float32),
+                    action_qpos=np.asarray(target, dtype=np.float32),
+                    action_gripper=np.array([float(gripper)], dtype=np.float32),
+                    tick=int(self.tick),
+                    sim_time=float(self.sim_time()),
+                ))
+                self._last_rec_q = q_now.copy()
+                self._last_rec_grip = grip_now
+
         action = RobotAction(
             arms={
                 'primary': ArmCommand(
@@ -725,6 +774,35 @@ class LiberoBackend:
                 self.latest_obs = res.observation
             self.encoder = np.asarray(res.observation.robot_state.joint_positions['primary'], dtype=np.float64).copy()
         self.tick += 1
+
+    def _flush_recorded_trajectory(self):
+        """Write pause-free 20Hz active-motion trajectory to episode_dir/demo_trajectory.h5."""
+        if not self.record_dataset or not self._traj_buf:
+            return None
+        import h5py
+        out_path = self.episode.directory / 'demo_trajectory.h5'
+        buf = self._traj_buf
+        with h5py.File(out_path, 'w') as hf:
+            obs_g = hf.create_group('obs')
+            obs_g.create_dataset('agentview_rgb', data=np.stack([r['agentview_rgb'] for r in buf]), compression='gzip', compression_opts=4)
+            obs_g.create_dataset('wrist_rgb', data=np.stack([r['wrist_rgb'] for r in buf]), compression='gzip', compression_opts=4)
+            obs_g.create_dataset('qpos', data=np.stack([r['qpos'] for r in buf]))
+            obs_g.create_dataset('tcp_xyz', data=np.stack([r['tcp_xyz'] for r in buf]))
+            obs_g.create_dataset('tcp_wxyz', data=np.stack([r['tcp_wxyz'] for r in buf]))
+            obs_g.create_dataset('gripper_pos', data=np.stack([r['gripper_pos'] for r in buf]))
+            actions = np.concatenate([np.stack([r['action_qpos'] for r in buf]), np.stack([r['action_gripper'] for r in buf])], axis=1)
+            hf.create_dataset('actions', data=actions.astype(np.float32))
+            hf.create_dataset('ticks', data=np.array([r['tick'] for r in buf], dtype=np.int32))
+            hf.create_dataset('sim_times', data=np.array([r['sim_time'] for r in buf], dtype=np.float32))
+            hf.attrs['suite'] = str(self.task_meta.get('suite', ''))
+            hf.attrs['task_id'] = int(self.task_meta.get('task_id', -1))
+            hf.attrs['seed'] = int(self.task_meta.get('seed', -1))
+            hf.attrs['language'] = str(self.task_meta.get('language', ''))
+            hf.attrs['num_steps'] = len(buf)
+            hf.attrs['active_motion_only'] = True
+            hf.attrs['preferred_grasp_rim'] = str(self.preferred_grasp_rim or '')
+        self._traj_buf = []
+        return out_path
 
     def sim_time(self):
         return float(self.adapter.current_time_s) if self.adapter is not None else 0.0
@@ -1268,7 +1346,9 @@ class LiberoBackend:
             ]
             # For far-side or semi-enclosed objects (e.g. open cabinet drawer, x > 0.64),
             # prefer the near-side (-X) rim first to maximize arm reachability and clear rear walls.
-            if center[0] > 0.64:
+            if self.preferred_grasp_rim:
+                rim_specs = sorted(rim_specs, key=lambda x: (0 if x[2] == self.preferred_grasp_rim else 1))
+            elif center[0] > 0.64:
                 rim_specs = [rim_specs[2], rim_specs[0], rim_specs[1], rim_specs[3]]
             for idx, (pt, q, tag) in enumerate(rim_specs):
                 offset_xy = [round(float(pt[0] - center[0]), 4), round(float(pt[1] - center[1]), 4)]
@@ -2149,6 +2229,10 @@ class LiberoBackend:
 
     def close(self):
         self.closing = True
+        try:
+            self._flush_recorded_trajectory()
+        except Exception:
+            pass
         if self.evaluation and self.adapter is not None:
             self._private_score()
         if self.adapter is not None:

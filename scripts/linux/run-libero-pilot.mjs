@@ -21,11 +21,15 @@ const pyBin = path.join(repoRoot, ".venv-libero", "bin", "python");
 
 function parseArgs(argv) {
   const args = {
-    mode: "verified", // "verified" (Arm B: 3-valued gate) | "baseline" (Arm A: self-reported finish)
+    mode: "verified", // "verified" | "verified_v3" | "baseline"
     suite: "libero_spatial",
     tasks: [0, 1, 2, 3, 4],
     seeds: [1, 2],
     maxDecisions: 28,
+    recordDataset: false,
+    graspRim: null,
+    cameraWidth: 640,
+    cameraHeight: 480,
     vllmUrl: "http://127.0.0.1:8000/v1/chat/completions",
     model: "Qwen/Qwen3.8-27B-FP8",
     out: path.join(repoRoot, "research", "libero_spatial_pilot_v2_20261211"),
@@ -36,7 +40,21 @@ function parseArgs(argv) {
     else if (k === "--suite" && v) { args.suite = v; i++; }
     else if (k === "--tasks" && v) { args.tasks = v.split(",").map((x) => Number(x.trim())); i++; }
     else if (k === "--seeds" && v) { args.seeds = v.split(",").map((x) => Number(x.trim())); i++; }
+    else if (k === "--seed-range" && v && v.includes("-")) {
+      const [a, b] = v.split("-").map((x) => Number(x.trim()));
+      args.seeds = [];
+      for (let s = a; s <= b; s++) args.seeds.push(s);
+      i++;
+    }
     else if (k === "--max-decisions" && v) { args.maxDecisions = Number(v); i++; }
+    else if (k === "--record-dataset") { args.recordDataset = true; }
+    else if (k === "--grasp-rim" && v) { args.graspRim = v.trim(); i++; }
+    else if (k === "--cam-res" && v && v.includes("x")) {
+      const [w, h] = v.split("x").map((x) => Number(x.trim()));
+      args.cameraWidth = w;
+      args.cameraHeight = h;
+      i++;
+    }
     else if (k === "--out" && v) { args.out = path.isAbsolute(v) ? v : path.join(repoRoot, v); i++; }
   }
   return args;
@@ -665,6 +683,10 @@ s.serve_forever()`;
       MUJOCO_GL: "egl",
       PYOPENGL_PLATFORM: "egl",
       TABLETOP_UNIVERSAL_PRIMITIVES: "1",
+      LIBERO_RECORD_DATASET: args.recordDataset ? "1" : "0",
+      LIBERO_CAM_WIDTH: String(args.cameraWidth),
+      LIBERO_CAM_HEIGHT: String(args.cameraHeight),
+      ...(args.graspRim ? { LIBERO_GRASP_RIM: args.graspRim } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
