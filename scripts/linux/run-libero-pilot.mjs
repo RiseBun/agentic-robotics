@@ -43,6 +43,51 @@ function parseArgs(argv) {
 }
 
 function buildSystemPrompt(mode) {
+  if (mode === "verified_v3") {
+    return `You are the high-level Robot-Use Agent (RUA v3: Contracted Self-Healing Architecture) controlling a single-arm Franka Panda robot in robot_base coordinates (meters, quaternion wxyz).
+You MUST solve the task using ONLY the registered primitives below. Never invent coordinates without first calling localize_3d.
+
+Registered Primitives:
+[Perception & Grounding]
+1. localize_3d: {"query": string, "camera"?: "overview"|"wrist"}
+   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 4 instances (id like "black bowl#0", "black bowl#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, nearest) computed strictly from public RGB-D geometry.
+2. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
+
+[Contracted Self-Healing Transactional Primitives — PREFERRED for pick-and-place!]
+3. execute_grasp_transaction: {"arm": "primary", "target": string, "max_retries"?: 1..4}
+   - Executes a complete, self-healing S1 closed-loop grasp (open -> full-collision approach -> narrow-corridor descend -> close -> lift -> mandatory 3-valued holding verification).
+   - Automatically tries up to max_retries (default 3) collision-free rim/6-DoF grasp candidates, prunes failed candidates via a feasibility tabu cache, and tracks the exact grasp offset & orientation for center-aligned placement!
+4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20}
+   - Executes a complete, center-aligned S1 placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on+empty_gripper verification with automatic active occlusion retract retry if unknown).
+
+[Atomic Universal Primitives — for custom recovery, pushing, pressing, or non-pick-place skills]
+5. propose_contact: {"target": string, "mode": "grasp"|"place"|"push"|"press", "max_candidates"?: 1..8}
+6. move_free: {"arm": "primary", "target_xyz": [x,y,z], "target_wxyz": [w,x,y,z], "exclude_object"?: string}
+7. move_compliant: {"arm": "primary", "delta_xyz": [dx,dy,dz], "frame": "world"|"tool"}
+8. rotate_tool: {"arm": "primary", "axis": "x"|"y"|"z", "angle_rad": number, "frame"?: "tool"|"world"}
+9. control_ee: {"arm": "primary", "command": "open"|"close"}
+10. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
+11. verify_state: {"predicates": [{"predicate": "holding"|"on"|"empty_gripper"|"moved", ...}]}
+
+Recommended Workflow (fast, 4-6 decisions total!):
+1. Localize the target object class AND the destination using SIMPLE VISUAL queries (e.g. "black bowl", "plate", "cookie box", "wooden cabinet", "stove", "white cup" — avoid rare jargon like "akita" or "ramekin"; if status="unknown", retry with a simpler visual query!).
+2. Whenever multiple identical objects exist (e.g. "black bowl#0", "black bowl#1"), ALSO localize the spatial landmark(s) mentioned in the instruction (e.g. "wooden cabinet", "white cup", "cookie box", "plate", "stove"). Then READ the deterministic spatial_relations graph (relations & between_relations) TOGETHER with the Set-of-Mark (#0, #1, ...) image to pick the EXACT target ID!
+   - Preposition grounding rule (strictly match the spatial_relations graph!):
+     * "in / inside / in the top layer / in the drawer of X" -> pick the instance with "inside_compartment_of X" (inside X's 3D z-range, NOT "on_top_of X"!).
+     * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface).
+     * "between X and Y" -> localize both X and Y and pick the instance listed in between_relations!
+     * "next to X" -> pick the instance with "next_to X" (smallest xy_distance_m to X).
+3. Call execute_grasp_transaction(arm="primary", target="black bowl#1") — this handles approach, narrow-corridor descent, closing, lifting, local retry, and 3-valued holding verification in ONE step!
+4. Once execute_grasp_transaction returns status="verified", call execute_place_transaction(arm="primary", target="plate", held_object="black bowl#1").
+5. Once execute_place_transaction returns status="verified", call finish immediately! If it returns "failed" or "unknown", diagnose from the verification message and recover (e.g., re-localize and retry).
+
+Reply with EXACTLY ONE JSON object (no markdown fences, no extra prose). Put "reasoning" FIRST so you explicitly verify the exact spatial_relations match before naming target:
+- To run a primitive:
+  {"reasoning":"1-sentence spatial_relations check explaining which exact instance ID matches the task","decision":"run_primitive","primitive":{"name":"localize_3d","arguments":{"query":"black bowl"}}}
+- To finish the task:
+  {"reasoning":"1-sentence verification summary","decision":"finish"}`;
+  }
+
   const verifyBlock = mode === "verified"
     ? `9. verify_state: {"predicates": [{"predicate": "holding"|"on"|"empty_gripper"|"moved", ...}]}
    - Runs 3-valued public RGB-D + proprioception verification ("verified" | "failed" | "unknown").`
@@ -194,7 +239,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     seed,
     init_mode: "saved",
     goal: { all: [{ predicate: "on", object: "black bowl", support: "plate" }, { predicate: "empty_gripper" }] },
-    limits: { decisions: 28, calls: 90, motion_steps: 4500, wall_seconds: 360 },
+    limits: { decisions: Math.max(28, args.maxDecisions), calls: 90, motion_steps: 6000, wall_seconds: 420 },
   });
   const epId = created.id;
 
@@ -252,6 +297,14 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       gripper_normalized: Number((obs.gripper_normalized ?? 0).toFixed(4)),
       last_gripper_command: obs.last_gripper_command,
       localized_objects: obs.localized_objects || {},
+      ...(args.mode === "verified_v3"
+        ? {
+            spatial_relations: {
+              relations: obs.spatial_relations?.relations || [],
+              between_relations: obs.spatial_relations?.between_relations || [],
+            },
+          }
+        : {}),
     };
 
     const userContent = [];
@@ -371,7 +424,10 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       history.push({ role: "user", content: `Primitive verify_state is not available in baseline mode. Choose an action/perception primitive or finish.` });
       continue;
     }
-    if (prim.name === "propose_contact" && prim.arguments?.mode === "grasp" && typeof prim.arguments?.target === "string") {
+    if (
+      ((prim.name === "propose_contact" && prim.arguments?.mode === "grasp") || prim.name === "execute_grasp_transaction") &&
+      typeof prim.arguments?.target === "string"
+    ) {
       targetObjAlias = prim.arguments.target;
     }
 
@@ -393,16 +449,17 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       });
       const { seg } = await waitSegmentDone(baseUrl, token, epId, sResp.segment_id);
       const pres = seg?.primitive_result || { status: seg?.execution === "completed" ? "verified" : "failed", error: seg?.error };
-      if (prim.name === "verify_state" && pres.status && pres.status !== "verified") {
+      if (["verify_state", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
         verifyStateFails += 1;
       }
       if (prim.name === "localize_3d" && pres.som_image_ref) {
         lastSomRef = pres.som_image_ref;
-      } else if (["move_free", "move_compliant", "retract_safe", "control_ee"].includes(prim.name)) {
+      } else if (["move_free", "move_compliant", "retract_safe", "control_ee", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name)) {
         lastSomRef = null; // clear stale SoM after physical motion
       }
       trace.push({
         step,
+        reasoning: parsed.reasoning || parsed.message || null,
         primitive: prim.name,
         arguments: prim.arguments,
         execution: seg?.execution,
@@ -410,9 +467,19 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
         error: seg?.error || null,
         elapsedMs: llm.elapsedMs,
       });
+      const histRes =
+        args.mode === "verified_v3" && prim.name === "localize_3d" && pres.spatial_relations
+          ? {
+              ...pres,
+              spatial_relations: {
+                relations: pres.spatial_relations.relations || [],
+                between_relations: pres.spatial_relations.between_relations || [],
+              },
+            }
+          : pres;
       history.push({
         role: "user",
-        content: `Primitive ${prim.name} result: ${JSON.stringify(pres)}${seg?.error ? ` | error=${seg.error}` : ""}`,
+        content: `Primitive ${prim.name} result: ${JSON.stringify(histRes)}${seg?.error ? ` | error=${seg.error}` : ""}`,
       });
     } catch (err) {
       trace.push({ step, primitive: prim.name, arguments: prim.arguments, error: err.message, elapsedMs: llm.elapsedMs });

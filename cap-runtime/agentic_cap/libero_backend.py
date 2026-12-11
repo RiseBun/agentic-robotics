@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 from scipy.spatial.transform import Rotation
 
 from .core import Episode, Halt, StaleRevision, plain
+from .spatial_relations import compute_spatial_relations
 from .robot_primitives import (
     OUT_OF_BAND_PRIMITIVES,
     PRIMITIVE_SPECS,
@@ -30,9 +31,72 @@ from .robot_primitives import (
     validate_primitive_call,
 )
 
-LIBERO_LIMITS = dict(decisions=28, calls=90, motion_steps=4500, wall_seconds=600)
+LIBERO_LIMITS = dict(decisions=28, calls=90, motion_steps=6000, wall_seconds=600)
 VALID_PREDICATES = {'holding', 'on', 'empty_gripper', 'moved'}
 ID_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
+
+TRANSACTIONAL_PRIMITIVE_SPECS = {
+    'execute_grasp_transaction': dict(
+        family='transactional_macro',
+        kind='primitive',
+        description='Atomic self-healing grasp transaction (open -> approach -> narrow-corridor descend -> close -> lift -> 3-valued holding check) with bounded local candidate retry and feasibility tabu pruning.',
+        required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
+        parameters=['arm', 'target'],
+        optional_parameters=['max_retries'],
+        requires=[],
+        ensures=[],
+        effects=[],
+    ),
+    'execute_place_transaction': dict(
+        family='transactional_macro',
+        kind='primitive',
+        description='Atomic center-aligned placement transaction (approach -> narrow-corridor descend -> release -> retract -> 3-valued on+empty_gripper check with active occlusion retry).',
+        required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
+        parameters=['arm', 'target'],
+        optional_parameters=['held_object', 'clearance_m'],
+        requires=[],
+        ensures=[],
+        effects=[],
+    ),
+}
+
+
+def validate_libero_skill_call(profile, name, arguments):
+    """Validate atomic universal primitives OR contracted transactional macro-primitives."""
+    if name in TRANSACTIONAL_PRIMITIVE_SPECS:
+        spec = TRANSACTIONAL_PRIMITIVE_SPECS[name]
+        if not isinstance(arguments, dict):
+            raise ValueError('Primitive arguments must be an object')
+        allowed = set(spec['parameters']) | set(spec['optional_parameters'])
+        extra = set(arguments) - allowed
+        if extra:
+            raise ValueError(f'Unsupported arguments for {name!r}: {sorted(extra)}')
+        missing = set(spec['parameters']) - set(arguments)
+        if missing:
+            raise ValueError(f'Missing required arguments for {name!r}: {sorted(missing)}')
+        args = copy.deepcopy(arguments)
+        arms = (profile or default_libero_panda_profile()).get('arms') or ['primary']
+        if args['arm'] not in arms:
+            raise ValueError(f'Unknown arm {args["arm"]!r}')
+        if not isinstance(args['target'], str) or not 1 <= len(args['target'].strip()) <= 128:
+            raise ValueError(f'{name}.target must be a non-empty string')
+        args['target'] = args['target'].strip()
+        if name == 'execute_grasp_transaction' and 'max_retries' in args:
+            mr = args['max_retries']
+            if not isinstance(mr, int) or isinstance(mr, bool) or not 1 <= mr <= 4:
+                raise ValueError('max_retries must be an integer in 1..4')
+        if name == 'execute_place_transaction':
+            if 'held_object' in args and (not isinstance(args['held_object'], str) or not args['held_object'].strip()):
+                raise ValueError('held_object must be a non-empty string')
+            if 'held_object' in args:
+                args['held_object'] = args['held_object'].strip()
+            if 'clearance_m' in args:
+                c = args['clearance_m']
+                if not isinstance(c, (int, float)) or isinstance(c, bool) or not 0.03 <= float(c) <= 0.20:
+                    raise ValueError('clearance_m must be in [0.03, 0.20]')
+                args['clearance_m'] = float(c)
+        return name, args
+    return validate_primitive_call(profile, name, arguments)
 
 
 def _digest(value):
@@ -157,6 +221,7 @@ def libero_system_description(profile=None, task_meta=None):
         ),
         capabilities=resolved,
         primitives=enabled_primitives(resolved),
+        transactional_primitives=copy.deepcopy(TRANSACTIONAL_PRIMITIVE_SPECS),
         disabled_primitives=disabled_primitives(resolved),
         out_of_band_primitives=copy.deepcopy(OUT_OF_BAND_PRIMITIVES),
     )
@@ -240,7 +305,7 @@ class LiberoSystem:
             skill = row['skill']
             if not isinstance(skill, dict) or set(skill) != {'name', 'arguments'}:
                 raise ValueError('Skill must have name and arguments')
-            name, args = validate_primitive_call(self.profile, skill['name'], skill['arguments'])
+            name, args = validate_libero_skill_call(self.profile, skill['name'], skill['arguments'])
             deps = row.get('depends_on', [])
             if not isinstance(deps, list) or len(deps) != len(set(deps)) or any(not isinstance(d, str) for d in deps):
                 raise ValueError('Invalid dependency list')
@@ -317,7 +382,8 @@ class LiberoSystem:
                 status=state,
             ))
 
-        prims = enabled_primitives(self.profile)
+        prims = dict(enabled_primitives(self.profile))
+        prims.update(TRANSACTIONAL_PRIMITIVE_SPECS)
         skills_list = [{**copy.deepcopy(v), 'name': k, 'kind': 'primitive'} for k, v in prims.items()]
         ready_nodes = [n['id'] for n in nodes if n['status'] == 'ready']
         phase = 'running' if active else ('ready' if ready_nodes else ('verified' if g.get('status') == 'verified' else 'planning'))
@@ -334,7 +400,8 @@ class LiberoSystem:
             revision=revision,
             description=libero_system_description(self.profile, snapshot.get('task_metadata')),
             world=dict(fresh=fresh, age_seconds=age, source=source, facts=facts,
-                       localized_objects=copy.deepcopy(snapshot.get('localized_objects', {}))),
+                       localized_objects=copy.deepcopy(snapshot.get('localized_objects', {})),
+                       spatial_relations=copy.deepcopy(snapshot.get('spatial_relations', {}))),
             task=dict(goal=goal, nodes=nodes, plan_version=self.plan_version,
                       status='verified' if g.get('status') == 'verified' else 'active',
                       execution=dict(phase=phase, ready_nodes=ready_nodes)),
@@ -384,7 +451,7 @@ class LiberoEpisode(Episode):
     def validate_skill(self, skill):
         if not isinstance(skill, dict) or set(skill) != {'name', 'arguments'}:
             raise ValueError('Skill requires name and arguments')
-        return validate_primitive_call(self.profile, skill['name'], skill['arguments'])
+        return validate_libero_skill_call(self.profile, skill['name'], skill['arguments'])
 
     def compile_skill(self, skill, system, snapshot):
         name, args = self.validate_skill(skill)
@@ -392,7 +459,8 @@ class LiberoEpisode(Episode):
         return f'{name}({kwargs})', None
 
     def skill_definition(self, name):
-        prims = enabled_primitives(self.profile)
+        prims = dict(enabled_primitives(self.profile))
+        prims.update(TRANSACTIONAL_PRIMITIVE_SPECS)
         if name not in prims:
             raise ValueError(f'Unknown or disabled primitive {name!r}')
         spec = copy.deepcopy(prims[name])
@@ -467,7 +535,10 @@ class LiberoBackend:
         self.objects = {}          # public SAM3-localized instances: key -> dict(geom, mask, camera, ...)
         self.baselines = {}        # first-seen public 3D centers for moved / placement anti-FP checks
         self.held_hint = None
+        self.last_grasped_target = None
         self.active_grasp_offset_xy = [0.0, 0.0]
+        self.active_grasp_quat_wxyz = [0.0, 1.0, 0.0, 0.0]
+        self.failed_grasp_keys = set()
         self.last_goal_verification = None
         self.closing = False
         self._obs_lock = threading.RLock()
@@ -610,6 +681,7 @@ class LiberoBackend:
             last_gripper_command=cmd_str,
             task_metadata=copy.deepcopy(self.task_meta),
             localized_objects=loc_summary,
+            spatial_relations=compute_spatial_relations(loc_summary),
             last_goal_verification=last_ver,
         )
 
@@ -693,7 +765,7 @@ class LiberoBackend:
                 break
         return cam_key, cam, kept
 
-    def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None):
+    def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None, corridor_radius=0.095):
         from cap_harness.contracts import PlanningScene, PointCloud, Pose
         from cap_harness.providers.curobo.client import CuRoboProvider
         self.episode.checkpoint(segment)
@@ -725,7 +797,9 @@ class LiberoBackend:
                 dist_xy = np.linalg.norm(points[:, :2] - closest, axis=1)
             else:
                 dist_xy = np.linalg.norm(points[:, :2] - a_pt[:2], axis=1)
-            in_corridor = (dist_xy < 0.095) & (points[:, 2] > -0.02) & (points[:, 2] < max(a_pt[2], b_pt[2]) + 0.14)
+            z_lo = max(-0.02, float(min(a_pt[2], b_pt[2])) - 0.04)
+            z_hi = float(max(a_pt[2], b_pt[2])) + 0.16
+            in_corridor = (dist_xy < float(corridor_radius)) & (points[:, 2] > z_lo) & (points[:, 2] < z_hi)
             points = points[~in_corridor]
 
         if len(points) > 12000:
@@ -767,16 +841,23 @@ class LiberoBackend:
             expected = np.asarray(trajectory.expected_start.joint_positions['primary'], dtype=np.float64)
             if float(np.max(np.abs(self.encoder - expected))) > 0.08:
                 raise ValueError('Trajectory start no longer matches encoders')
+        # Faithful waypoint tracking: wait up to 7 physics ticks per waypoint until within 0.04 rad
+        # so velocity clamping (0.05 rad/step) never causes chord/corner-cutting into cabinet/table obstacles!
         for waypoint in trajectory.joint_positions:
+            wp_arr = np.asarray(waypoint, dtype=np.float64)
             with e.cv:
                 e.checkpoint(segment)
-                e.target = np.asarray(waypoint, dtype=np.float64).tolist()
+                e.target = wp_arr.tolist()
                 e.motion = True
-                tick = self.tick
-                while self.tick <= tick:
-                    e.checkpoint(segment)
-                    e.cv.wait(0.02)
-        end = self.tick + 65
+                wp_end = self.tick + 7
+                while self.tick < wp_end:
+                    tick = self.tick
+                    while self.tick <= tick:
+                        e.checkpoint(segment)
+                        e.cv.wait(0.02)
+                    if float(np.max(np.abs(self.encoder - wp_arr))) <= 0.04:
+                        break
+        end = self.tick + 95
         final_wp = np.asarray(trajectory.joint_positions[-1], dtype=np.float64)
         with e.cv:
             while float(np.max(np.abs(self.encoder - final_wp))) > 0.012:
@@ -964,6 +1045,197 @@ class LiberoBackend:
             self.last_goal_verification = copy.deepcopy(verdict)
         return verdict
 
+    def _resolve_object_entry(self, target):
+        with self._obs_lock:
+            entry = self.objects.get(target)
+        if entry is not None:
+            return entry
+        _, _, insts = self._segment_instances(_base_query(target), 'overview')
+        if not insts:
+            return None
+        idx = 0
+        if '#' in target:
+            try:
+                idx = int(target.split('#', 1)[1])
+            except ValueError:
+                idx = 0
+        entry = insts[min(idx, len(insts) - 1)]
+        with self._obs_lock:
+            self.objects[target] = entry
+            self.baselines.setdefault(target, list(entry['position_xyz']))
+        return entry
+
+    def _drive_gripper(self, segment, target_grip, target_name=None, grasp_quat=None):
+        e = self.episode
+        with e.cv:
+            e.checkpoint(segment)
+            e.gripper = float(target_grip)
+            e.motion = True
+            start = self.tick
+            while self.tick - start < 30:
+                e.checkpoint(segment)
+                e.cv.wait(0.03)
+            e.motion = False
+            self.last_action_tick = self.tick
+            self.last_goal_verification = None
+        if target_grip > 0.5:
+            self.held_hint = None
+            self.active_grasp_offset_xy = [0.0, 0.0]
+            self.active_grasp_quat_wxyz = [0.0, 1.0, 0.0, 0.0]
+        else:
+            self.held_hint = target_name or 'grasped_object'
+            if target_name:
+                self.last_grasped_target = target_name
+            snap_now = e.observe()
+            tcp_xy = np.asarray((snap_now.get('tcp_xyz') or [0.0, 0.0, 0.0])[:2], dtype=np.float64)
+            tcp_q = snap_now.get('tcp_wxyz')
+            if grasp_quat is not None:
+                self.active_grasp_quat_wxyz = [round(float(v), 5) for v in grasp_quat]
+            elif tcp_q is not None:
+                self.active_grasp_quat_wxyz = [round(float(v), 5) for v in tcp_q]
+            best_off = None
+            with self._obs_lock:
+                if target_name and target_name in self.objects:
+                    c_xy = np.asarray(self.objects[target_name]['position_xyz'][:2], dtype=np.float64)
+                    if float(np.linalg.norm(tcp_xy - c_xy)) < 0.12:
+                        best_off = (tcp_xy - c_xy).tolist()
+                if best_off is None:
+                    best_d = 0.09
+                    for obj_info in self.objects.values():
+                        c_xy = np.asarray(obj_info['position_xyz'][:2], dtype=np.float64)
+                        d = float(np.linalg.norm(tcp_xy - c_xy))
+                        if d < best_d:
+                            best_d = d
+                            best_off = (tcp_xy - c_xy).tolist()
+            if best_off is not None:
+                self.active_grasp_offset_xy = [round(float(best_off[0]), 4), round(float(best_off[1]), 4)]
+        return e.observe()
+
+    def _build_grasp_candidates(self, target, entry, max_candidates=6):
+        lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
+        hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
+        center = (lo + hi) / 2.0
+        ex, ey, ez = hi - lo
+        candidates = []
+        app_z = float(min(0.56, hi[2] + 0.12))
+        lift_z = float(min(0.58, hi[2] + 0.14))
+
+        if max(ex, ey) > 0.072:
+            rim_z = float(max(lo[2] + 0.015, hi[2] - 0.015))
+            rim_specs = [
+                ([center[0], hi[1] - 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_plus_y'),
+                ([center[0], lo[1] + 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_minus_y'),
+                ([lo[0] + 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_minus_x'),
+                ([hi[0] - 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_plus_x'),
+            ]
+            # For far-side or semi-enclosed objects (e.g. open cabinet drawer, x > 0.64),
+            # prefer the near-side (-X) rim first to maximize arm reachability and clear rear walls.
+            if center[0] > 0.64:
+                rim_specs = [rim_specs[2], rim_specs[0], rim_specs[1], rim_specs[3]]
+            for idx, (pt, q, tag) in enumerate(rim_specs):
+                offset_xy = [round(float(pt[0] - center[0]), 4), round(float(pt[1] - center[1]), 4)]
+                candidates.append(dict(
+                    candidate_key=f'{target}:{tag}',
+                    contact_xyz=[round(float(v), 4) for v in pt],
+                    approach_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(app_z, 4)],
+                    lift_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(lift_z, 4)],
+                    quat_wxyz=q,
+                    grasp_offset_xy=offset_xy,
+                    score=round(0.92 - idx * 0.02, 2),
+                    provider=f'measured_rim_geometry:{tag}',
+                ))
+        else:
+            gz = float(max(lo[2] + 0.012, hi[2] - min(0.02, ez * 0.4)))
+            for idx, (q, tag) in enumerate(([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x')):
+                candidates.append(dict(
+                    candidate_key=f'{target}:{tag}',
+                    contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(gz, 4)],
+                    approach_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(app_z, 4)],
+                    lift_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(lift_z, 4)],
+                    quat_wxyz=q,
+                    grasp_offset_xy=[0.0, 0.0],
+                    score=round(0.90 - idx * 0.02, 2),
+                    provider=f'measured_centroid_geometry:{tag}',
+                ))
+
+        # Query Contact-GraspNet (:8115) for learned 6-DoF candidates (relaxed tilt <= -0.20)
+        try:
+            if entry.get('mask') is not None:
+                _, cam = self._get_camera(entry.get('camera', 'agentview'))
+                obj_cam, _ = _project_cam(cam, entry['mask'])
+                scene_cam, _ = _project_cam(cam)
+                if len(obj_cam) >= 24 and len(scene_cam) >= 24:
+                    from cap_harness.contracts import PointCloud
+                    from cap_harness.providers.graspnet.client import GraspNetProvider
+                    gp = GraspNetProvider(self.graspnet_url, timeout_s=20, max_retries=0)
+                    gres = gp.generate_grasps(
+                        PointCloud(obj_cam, 'camera'),
+                        scene_point_cloud=PointCloud(scene_cam[::4], 'camera'),
+                        max_candidates=4,
+                    )
+                    if gres.ok and gres.grasps:
+                        T_cb = _pose_to_matrix(cam.camera_pose)
+                        R_cb, t_cb = T_cb[:3, :3], T_cb[:3, 3]
+                        for g_idx, g in enumerate(sorted(gres.grasps, key=lambda x: x.score, reverse=True)):
+                            pos = R_cb @ np.asarray(g.pose.position) + t_cb
+                            gq = np.asarray(g.pose.quaternion_wxyz)
+                            rot = R_cb @ Rotation.from_quat([gq[1], gq[2], gq[3], gq[0]]).as_matrix()
+                            if rot[2, 2] > -0.20:
+                                continue
+                            tcp_pos = pos + rot @ np.array([0.0, 0.0, 0.105])
+                            qw = Rotation.from_matrix(rot).as_quat()[[3, 0, 1, 2]].tolist()
+                            candidates.append(dict(
+                                candidate_key=f'{target}:graspnet_{g_idx}',
+                                contact_xyz=[round(float(v), 4) for v in tcp_pos],
+                                approach_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(min(0.56, float(tcp_pos[2] + 0.12)), 4)],
+                                lift_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(min(0.58, float(tcp_pos[2] + 0.15)), 4)],
+                                quat_wxyz=[round(float(v), 5) for v in qw],
+                                grasp_offset_xy=[round(float(tcp_pos[0] - center[0]), 4), round(float(tcp_pos[1] - center[1]), 4)],
+                                score=round(float(g.score), 4),
+                                provider='contact_graspnet',
+                            ))
+        except Exception:
+            pass
+        return candidates[:max_candidates]
+
+    def _build_place_candidates(self, target, entry, clearance_m=0.055):
+        lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
+        hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
+        center = (lo + hi) / 2.0
+        ox, oy = self.active_grasp_offset_xy if self.held_hint else [0.0, 0.0]
+        grasp_q = list(self.active_grasp_quat_wxyz) if self.held_hint else [0.0, 1.0, 0.0, 0.0]
+
+        candidates = []
+        # Primary placement preserves grasp orientation so (ox, oy) translates rigidly without rotating!
+        px = float(center[0] + ox)
+        py = float(center[1] + oy)
+        candidates.append(dict(
+            contact_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + clearance_m), 4)],
+            approach_xyz=[round(px, 4), round(py, 4), round(float(min(0.56, hi[2] + 0.16)), 4)],
+            quat_wxyz=grasp_q,
+            applied_grasp_offset_xy=[round(ox, 4), round(oy, 4)],
+            support_center_xyz=[round(float(v), 4) for v in center],
+            score=0.94,
+            provider='measured_support_surface:aligned_orientation',
+        ))
+        # Fallback placement at default top-down yaw with exact SE(3)-rotated grasp offset
+        default_q = [0.0, 1.0, 0.0, 0.0]
+        if float(np.linalg.norm(np.asarray(grasp_q) - np.asarray(default_q))) > 0.05:
+            R_g = Rotation.from_quat([grasp_q[1], grasp_q[2], grasp_q[3], grasp_q[0]]).as_matrix()
+            R_d = Rotation.from_quat([default_q[1], default_q[2], default_q[3], default_q[0]]).as_matrix()
+            rot_off = (R_d @ R_g.T) @ np.array([ox, oy, 0.0], dtype=np.float64)
+            fx, fy = float(center[0] + rot_off[0]), float(center[1] + rot_off[1])
+            candidates.append(dict(
+                contact_xyz=[round(fx, 4), round(fy, 4), round(float(hi[2] + clearance_m), 4)],
+                approach_xyz=[round(fx, 4), round(fy, 4), round(float(min(0.56, hi[2] + 0.16)), 4)],
+                quat_wxyz=default_q,
+                applied_grasp_offset_xy=[round(float(rot_off[0]), 4), round(float(rot_off[1]), 4)],
+                support_center_xyz=[round(float(v), 4) for v in center],
+                score=0.88,
+                provider='measured_support_surface:default_yaw_fallback',
+            ))
+        return candidates
+
     def tools(self, segment):
         b = self
         e = b.episode
@@ -978,7 +1250,7 @@ class LiberoBackend:
             e.checkpoint(segment)
             if name != allowed:
                 raise ValueError(f'Primitive {name!r} outside admitted node operation {allowed!r}')
-            norm_name, norm_args = validate_primitive_call(e.profile, name, args)
+            norm_name, norm_args = validate_libero_skill_call(e.profile, name, args)
             if norm_args != bound_args:
                 raise ValueError(f'Primitive {norm_name!r} arguments differ from admitted task node')
             return norm_args
@@ -1027,6 +1299,11 @@ class LiberoBackend:
                         uv_center=[round(x, 1) for x in inst['uv_center']],
                     ))
             primary = public_instances[0]
+            with b._obs_lock:
+                loc_summary = {
+                    k: {'bbox_min_xyz': v['bbox_min_xyz'], 'bbox_max_xyz': v['bbox_max_xyz'], 'position_xyz': v['position_xyz']}
+                    for k, v in b.objects.items()
+                }
             return _finish('localize_3d', dict(
                 status='verified',
                 query=a['query'],
@@ -1038,124 +1315,30 @@ class LiberoBackend:
                 bbox_max_xyz=primary['bbox_max_xyz'],
                 extent_xyz=primary['extent_xyz'],
                 instances=public_instances,
+                spatial_relations=compute_spatial_relations(loc_summary),
                 evidence_source='open_vocab_sam3_calibrated_rgbd',
             ))
 
         def prim_propose_contact(target, mode, max_candidates=None):
             a = _guard('propose_contact', {k: v for k, v in dict(target=target, mode=mode, max_candidates=max_candidates).items() if v is not None})
             max_c = a.get('max_candidates', 4)
-            with b._obs_lock:
-                entry = b.objects.get(a['target'])
+            entry = b._resolve_object_entry(a['target'])
             if entry is None:
-                # Auto-localize if target not yet cached
-                _, _, insts = b._segment_instances(_base_query(a['target']), 'overview')
-                if not insts:
-                    return _finish('propose_contact', dict(status='unknown', target=a['target'], mode=a['mode'],
-                                                           candidates=[], reason='target_not_localized'))
-                idx = 0
-                if '#' in a['target']:
-                    try:
-                        idx = int(a['target'].split('#', 1)[1])
-                    except ValueError:
-                        idx = 0
-                entry = insts[min(idx, len(insts) - 1)]
-                with b._obs_lock:
-                    b.objects[a['target']] = entry
-                    b.baselines.setdefault(a['target'], list(entry['position_xyz']))
+                return _finish('propose_contact', dict(status='unknown', target=a['target'], mode=a['mode'],
+                                                       candidates=[], reason='target_not_localized'))
 
             lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
             hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
             center = (lo + hi) / 2.0
-            ex, ey, ez = hi - lo
             candidates = []
 
             if a['mode'] == 'grasp':
-                # If wider than Panda's 0.08m jaw (e.g., bowls/mugs/boxes), propose rim grasps first!
-                if max(ex, ey) > 0.072:
-                    # +Y and -Y rim with fingers opening along Y (q_wxyz=[0, 1, 0, 0])
-                    rim_z = float(max(lo[2] + 0.015, hi[2] - 0.015))
-                    rim_specs = [
-                        ([center[0], hi[1] - 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_plus_y'),
-                        ([center[0], lo[1] + 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_minus_y'),
-                        ([lo[0] + 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_minus_x'),
-                        ([hi[0] - 0.010, center[1], rim_z], [0.0, 0.707107, 0.707107, 0.0], 'rim_plus_x'),
-                    ]
-                    for pt, q, tag in rim_specs:
-                        offset_xy = [round(float(pt[0] - center[0]), 4), round(float(pt[1] - center[1]), 4)]
-                        candidates.append(dict(
-                            contact_xyz=[round(float(v), 4) for v in pt],
-                            approach_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(hi[2] + 0.12), 4)],
-                            lift_xyz=[round(float(pt[0]), 4), round(float(pt[1]), 4), round(float(hi[2] + 0.17), 4)],
-                            quat_wxyz=q,
-                            grasp_offset_xy=offset_xy,
-                            score=0.90 if 'plus_y' in tag else 0.85,
-                            provider=f'measured_rim_geometry:{tag}',
-                        ))
-                else:
-                    gz = float(max(lo[2] + 0.012, hi[2] - min(0.02, ez * 0.4)))
-                    for q in ([0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]):
-                        candidates.append(dict(
-                            contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(gz, 4)],
-                            approach_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2] + 0.12), 4)],
-                            lift_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2] + 0.17), 4)],
-                            quat_wxyz=q,
-                            grasp_offset_xy=[0.0, 0.0],
-                            score=0.88,
-                            provider='measured_centroid_geometry',
-                        ))
-                # Also query Contact-GraspNet (:8115) for learned 6-DoF candidates!
-                try:
-                    if entry.get('mask') is not None:
-                        _, cam = b._get_camera(entry.get('camera', 'agentview'))
-                        obj_cam, _ = _project_cam(cam, entry['mask'])
-                        scene_cam, _ = _project_cam(cam)
-                        if len(obj_cam) >= 24 and len(scene_cam) >= 24:
-                            from cap_harness.contracts import PointCloud
-                            from cap_harness.providers.graspnet.client import GraspNetProvider
-                            gp = GraspNetProvider(b.graspnet_url, timeout_s=20, max_retries=0)
-                            gres = gp.generate_grasps(
-                                PointCloud(obj_cam, 'camera'),
-                                scene_point_cloud=PointCloud(scene_cam[::4], 'camera'),
-                                max_candidates=4,
-                            )
-                            if gres.ok and gres.grasps:
-                                T_cb = _pose_to_matrix(cam.camera_pose)
-                                R_cb, t_cb = T_cb[:3, :3], T_cb[:3, 3]
-                                for g in sorted(gres.grasps, key=lambda x: x.score, reverse=True):
-                                    pos = R_cb @ np.asarray(g.pose.position) + t_cb
-                                    gq = np.asarray(g.pose.quaternion_wxyz)
-                                    rot = R_cb @ Rotation.from_quat([gq[1], gq[2], gq[3], gq[0]]).as_matrix()
-                                    if rot[2, 2] > -0.4:
-                                        continue
-                                    tcp_pos = pos + rot @ np.array([0.0, 0.0, 0.105])
-                                    qw = Rotation.from_matrix(rot).as_quat()[[3, 0, 1, 2]].tolist()
-                                    candidates.append(dict(
-                                        contact_xyz=[round(float(v), 4) for v in tcp_pos],
-                                        approach_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(float(tcp_pos[2] + 0.12), 4)],
-                                        lift_xyz=[round(float(tcp_pos[0]), 4), round(float(tcp_pos[1]), 4), round(float(tcp_pos[2] + 0.17), 4)],
-                                        quat_wxyz=[round(float(v), 5) for v in qw],
-                                        grasp_offset_xy=[round(float(tcp_pos[0] - center[0]), 4), round(float(tcp_pos[1] - center[1]), 4)],
-                                        score=round(float(g.score), 4),
-                                        provider='contact_graspnet',
-                                    ))
-                except Exception:
-                    pass
-                # Track offset of the primary rim/grasp candidate so place can offer center-aligned pose
+                candidates = b._build_grasp_candidates(a['target'], entry, max_candidates=max_c)
                 if candidates:
                     b.active_grasp_offset_xy = list(candidates[0].get('grasp_offset_xy', [0.0, 0.0]))
+                    b.active_grasp_quat_wxyz = list(candidates[0].get('quat_wxyz', [0.0, 1.0, 0.0, 0.0]))
             elif a['mode'] == 'place':
-                ox, oy = b.active_grasp_offset_xy if b.held_hint else [0.0, 0.0]
-                px = float(center[0] + ox)
-                py = float(center[1] + oy)
-                candidates.append(dict(
-                    contact_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + 0.055), 4)],
-                    approach_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + 0.16), 4)],
-                    quat_wxyz=[0.0, 1.0, 0.0, 0.0],
-                    applied_grasp_offset_xy=[round(ox, 4), round(oy, 4)],
-                    support_center_xyz=[round(float(v), 4) for v in center],
-                    score=0.92,
-                    provider='measured_support_surface',
-                ))
+                candidates = b._build_place_candidates(a['target'], entry, clearance_m=0.055)
             elif a['mode'] == 'press':
                 candidates.append(dict(
                     contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(float(hi[2]), 4)],
@@ -1263,37 +1446,7 @@ class LiberoBackend:
             ).items() if v is not None})
             cmd = a['command']
             target_grip = (1.0 if a['width_m'] > 0.04 else 0.0) if cmd == 'width' else (1.0 if cmd == 'open' else 0.0)
-            with e.cv:
-                e.checkpoint(segment)
-                e.gripper = target_grip
-                e.motion = True
-                start = b.tick
-                while b.tick - start < 30:
-                    e.checkpoint(segment)
-                    e.cv.wait(0.03)
-                e.motion = False
-                b.last_action_tick = b.tick
-                b.last_goal_verification = None
-            if target_grip > 0.5:
-                b.held_hint = None
-                b.active_grasp_offset_xy = [0.0, 0.0]
-            else:
-                b.held_hint = 'grasped_object'
-                # Compute actual public grasp offset from TCP proprioception vs nearest SAM3 object
-                snap_now = e.observe()
-                tcp_xy = np.asarray((snap_now.get('tcp_xyz') or [0.0, 0.0, 0.0])[:2], dtype=np.float64)
-                with b._obs_lock:
-                    best_off = None
-                    best_d = 0.09
-                    for obj_info in b.objects.values():
-                        c_xy = np.asarray(obj_info['position_xyz'][:2], dtype=np.float64)
-                        d = float(np.linalg.norm(tcp_xy - c_xy))
-                        if d < best_d:
-                            best_d = d
-                            best_off = (tcp_xy - c_xy).tolist()
-                if best_off is not None:
-                    b.active_grasp_offset_xy = [round(float(best_off[0]), 4), round(float(best_off[1]), 4)]
-            snap = e.observe()
+            snap = b._drive_gripper(segment, target_grip)
             return _finish('control_ee', dict(
                 status='verified', arm=a['arm'], command=cmd,
                 gripper_normalized=snap.get('gripper_normalized'),
@@ -1325,6 +1478,210 @@ class LiberoBackend:
                 checks=res,
             ))
 
+        def prim_execute_grasp_transaction(arm, target, max_retries=None):
+            """Contracted self-healing grasp transaction (S1 fast closed-loop, zero simulator ground truth)."""
+            a = _guard('execute_grasp_transaction', {k: v for k, v in dict(
+                arm=arm, target=target, max_retries=max_retries
+            ).items() if v is not None})
+            target_name = a['target']
+            max_tries = int(a.get('max_retries', 3))
+            entry = b._resolve_object_entry(target_name)
+            if entry is None:
+                return _finish('execute_grasp_transaction', dict(
+                    status='unknown', arm=a['arm'], target=target_name,
+                    reason='target_not_localized', attempts=[],
+                ))
+            all_cands = b._build_grasp_candidates(target_name, entry, max_candidates=6)
+            if not all_cands:
+                return _finish('execute_grasp_transaction', dict(
+                    status='unknown', arm=a['arm'], target=target_name,
+                    reason='no_grasp_candidates', attempts=[],
+                ))
+            # Feasibility Tabu Cache pruning: skip previously failed candidate keys for this target
+            filtered = [c for c in all_cands if c.get('candidate_key') not in b.failed_grasp_keys]
+            if not filtered:
+                # Reset tabu for this target if every candidate was exhausted
+                b.failed_grasp_keys = {k for k in b.failed_grasp_keys if not k.startswith(f'{target_name}:')}
+                filtered = list(all_cands)
+
+            attempts = []
+            last_ver = None
+            for cand in filtered[:max_tries]:
+                ckey = cand.get('candidate_key') or cand.get('provider', 'cand')
+                app = np.asarray(cand['approach_xyz'], dtype=np.float64)
+                con = np.asarray(cand['contact_xyz'], dtype=np.float64)
+                lift = np.asarray(cand['lift_xyz'], dtype=np.float64)
+                q = np.asarray(cand['quat_wxyz'], dtype=np.float64)
+                att = dict(candidate_key=ckey, provider=cand.get('provider'), approach_xyz=cand['approach_xyz'], contact_xyz=cand['contact_xyz'])
+                try:
+                    snap_pre = e.observe()
+                    if snap_pre.get('last_gripper_command') != 'open' or (snap_pre.get('gripper_normalized') or 0.0) < 0.70:
+                        b._drive_gripper(segment, 1.0)
+
+                    # 1. Full-collision approach above object
+                    traj_app = b._plan_pose(segment, app, q, exclude=target_name, contact_corridor=None)
+                    b._move_trajectory(segment, traj_app)
+
+                    # 2. Narrow-corridor descent into contact (0.095m, fallback 0.115m for tight drawers)
+                    corridor_used = 0.095
+                    try:
+                        traj_des = b._plan_pose(segment, con, q, exclude=target_name, contact_corridor=(app, con), corridor_radius=0.095)
+                    except ValueError:
+                        corridor_used = 0.115
+                        traj_des = b._plan_pose(segment, con, q, exclude=target_name, contact_corridor=(app, con), corridor_radius=0.115)
+                    b._move_trajectory(segment, traj_des)
+
+                    # 3. Close gripper and record public grasp offset & orientation
+                    b._drive_gripper(segment, 0.0, target_name=target_name, grasp_quat=cand['quat_wxyz'])
+
+                    # 4. Lift vertically out of contact corridor (with ceiling fallback)
+                    try:
+                        traj_lift = b._plan_pose(segment, lift, q, exclude=target_name, contact_corridor=(con, lift), corridor_radius=corridor_used)
+                    except ValueError:
+                        alt_lift = np.array([con[0], con[1], min(0.56, con[2] + 0.11)], dtype=np.float64)
+                        traj_lift = b._plan_pose(segment, alt_lift, q, exclude=target_name, contact_corridor=(con, alt_lift), corridor_radius=corridor_used)
+                    b._move_trajectory(segment, traj_lift)
+
+                    # 5. Mandatory 3-valued public postcondition verification: holding(target)
+                    snap_post = e.observe()
+                    ver = b.verify({'all': [{'predicate': 'holding', 'object': target_name}]}, snap_post)
+                    last_ver = ver
+                    att['verification_status'] = ver.get('status')
+                    att['verification_reason'] = (ver.get('conditions') or [{}])[0].get('reason')
+                    attempts.append(att)
+
+                    if ver.get('status') == 'verified':
+                        return _finish('execute_grasp_transaction', dict(
+                            status='verified',
+                            arm=a['arm'],
+                            target=target_name,
+                            selected_candidate=ckey,
+                            provider=cand.get('provider'),
+                            grasp_offset_xy=list(b.active_grasp_offset_xy),
+                            grasp_quat_wxyz=list(b.active_grasp_quat_wxyz),
+                            tcp_xyz=snap_post.get('tcp_xyz'),
+                            gripper_normalized=snap_post.get('gripper_normalized'),
+                            attempts=attempts,
+                            verification=ver,
+                        ))
+                    # Failed or unknown holding -> prune candidate & open gripper before retrying
+                    b.failed_grasp_keys.add(ckey)
+                    b._drive_gripper(segment, 1.0)
+                except Halt:
+                    raise
+                except Exception as exc:
+                    att['error'] = str(exc)
+                    attempts.append(att)
+                    b.failed_grasp_keys.add(ckey)
+                    try:
+                        b._drive_gripper(segment, 1.0)
+                    except Exception:
+                        pass
+
+            final_st = 'unknown' if (last_ver and last_ver.get('status') == 'unknown') else 'failed'
+            return _finish('execute_grasp_transaction', dict(
+                status=final_st,
+                arm=a['arm'],
+                target=target_name,
+                reason='all_grasp_attempts_failed_or_unverified',
+                attempts=attempts,
+                failed_tabu_count=len(b.failed_grasp_keys),
+                verification=last_ver,
+            ))
+
+        def prim_execute_place_transaction(arm, target, held_object=None, clearance_m=None):
+            """Contracted center-aligned placement transaction with 3-valued verification and active occlusion retry."""
+            a = _guard('execute_place_transaction', {k: v for k, v in dict(
+                arm=arm, target=target, held_object=held_object, clearance_m=clearance_m
+            ).items() if v is not None})
+            dest_name = a['target']
+            obj_name = a.get('held_object') or b.last_grasped_target or 'black bowl'
+            clearance = float(a.get('clearance_m', 0.055))
+            entry = b._resolve_object_entry(dest_name)
+            if entry is None:
+                return _finish('execute_place_transaction', dict(
+                    status='unknown', arm=a['arm'], target=dest_name, held_object=obj_name,
+                    reason='destination_not_localized',
+                ))
+
+            cands = b._build_place_candidates(dest_name, entry, clearance_m=clearance)
+            used_cand = None
+            plan_errors = []
+            for cand in cands:
+                app = np.asarray(cand['approach_xyz'], dtype=np.float64)
+                con = np.asarray(cand['contact_xyz'], dtype=np.float64)
+                q = np.asarray(cand['quat_wxyz'], dtype=np.float64)
+                try:
+                    # 1. Full-collision approach above destination
+                    traj_app = b._plan_pose(segment, app, q, exclude=None, contact_corridor=None)
+                    b._move_trajectory(segment, traj_app)
+                    # 2. Narrow-corridor descent to release height
+                    try:
+                        traj_des = b._plan_pose(segment, con, q, exclude=None, contact_corridor=(app, con), corridor_radius=0.095)
+                    except ValueError:
+                        traj_des = b._plan_pose(segment, con, q, exclude=None, contact_corridor=(app, con), corridor_radius=0.115)
+                    b._move_trajectory(segment, traj_des)
+                    used_cand = cand
+                    break
+                except Halt:
+                    raise
+                except Exception as exc:
+                    plan_errors.append(f"{cand.get('provider')}: {exc}")
+
+            if used_cand is None:
+                return _finish('execute_place_transaction', dict(
+                    status='failed', arm=a['arm'], target=dest_name, held_object=obj_name,
+                    reason='place_motion_planning_failed', errors=plan_errors,
+                ))
+
+            # 3. Release object cleanly
+            b._drive_gripper(segment, 1.0)
+
+            # 4. Retract vertically out of sightline
+            app = np.asarray(used_cand['approach_xyz'], dtype=np.float64)
+            con = np.asarray(used_cand['contact_xyz'], dtype=np.float64)
+            q = np.asarray(used_cand['quat_wxyz'], dtype=np.float64)
+            try:
+                traj_ret = b._plan_pose(segment, app, q, exclude=None, contact_corridor=(con, app), corridor_radius=0.095)
+                b._move_trajectory(segment, traj_ret)
+            except Exception:
+                pass
+
+            # 5. Mandatory 3-valued public verification: on(obj, dest) AND empty_gripper
+            preds = [
+                {'predicate': 'on', 'object': obj_name, 'support': dest_name},
+                {'predicate': 'empty_gripper'},
+            ]
+            snap_post = e.observe()
+            ver = b.verify({'all': preds}, snap_post)
+            active_occlusion_retried = False
+
+            # 6. Active occlusion resolution if verdict is 'unknown': retract higher to clear camera FOV and re-verify once
+            if ver.get('status') == 'unknown':
+                active_occlusion_retried = True
+                cur_xyz = np.asarray(snap_post.get('tcp_xyz') or app, dtype=np.float64)
+                cur_q = np.asarray(snap_post.get('tcp_wxyz') or q, dtype=np.float64)
+                higher = np.array([cur_xyz[0], cur_xyz[1], min(0.58, cur_xyz[2] + 0.08)], dtype=np.float64)
+                try:
+                    traj_hi = b._plan_pose(segment, higher, cur_q, exclude=None, contact_corridor=(cur_xyz, higher), corridor_radius=0.095)
+                    b._move_trajectory(segment, traj_hi)
+                    snap_post = e.observe()
+                    ver = b.verify({'all': preds}, snap_post)
+                except Exception:
+                    pass
+
+            return _finish('execute_place_transaction', dict(
+                status=ver.get('status', 'unknown'),
+                arm=a['arm'],
+                target=dest_name,
+                held_object=obj_name,
+                place_pose=used_cand,
+                active_occlusion_retried=active_occlusion_retried,
+                tcp_xyz=snap_post.get('tcp_xyz'),
+                gripper_normalized=snap_post.get('gripper_normalized'),
+                verification=ver,
+            ))
+
         return dict(
             localize_3d=prim_localize_3d,
             propose_contact=prim_propose_contact,
@@ -1335,6 +1692,8 @@ class LiberoBackend:
             control_ee=prim_control_ee,
             retract_safe=prim_retract_safe,
             verify_state=prim_verify_state,
+            execute_grasp_transaction=prim_execute_grasp_transaction,
+            execute_place_transaction=prim_execute_place_transaction,
         )
 
     def close(self):

@@ -13,8 +13,10 @@ from agentic_cap.libero_backend import (
     LiberoSystem,
     libero_system_description,
     validate_libero_goal,
+    validate_libero_skill_call,
 )
 from agentic_cap.robot_primitives import default_libero_panda_profile, enabled_primitives
+from agentic_cap.spatial_relations import compute_spatial_relations
 
 
 class LiberoUnitTest(unittest.TestCase):
@@ -133,6 +135,91 @@ class LiberoUnitTest(unittest.TestCase):
             _, _, insts = backend._segment_instances('ramekin', 'overview')
         self.assertEqual(insts, [])
         self.assertAlmostEqual(backend._last_sam3_top_score, 0.0002, places=4)
+
+    def test_spatial_relation_graph_disambiguates_cabinet_drawer_and_between(self):
+        # Task 4 cabinet scenario: bowl#0 on top of cabinet, bowl#1 inside open top drawer
+        cabinet_objs = {
+            'wooden cabinet': {'bbox_min_xyz': [0.68, -0.25, 0.0], 'bbox_max_xyz': [0.92, 0.01, 0.217]},
+            'wooden cabinet#0': {'bbox_min_xyz': [0.68, -0.25, 0.0], 'bbox_max_xyz': [0.92, 0.01, 0.217]},
+            'black bowl': {'bbox_min_xyz': [0.75, -0.17, 0.22], 'bbox_max_xyz': [0.85, -0.07, 0.27]},
+            'black bowl#0': {'bbox_min_xyz': [0.75, -0.17, 0.22], 'bbox_max_xyz': [0.85, -0.07, 0.27]},
+            'black bowl#1': {'bbox_min_xyz': [0.69, -0.18, 0.16], 'bbox_max_xyz': [0.79, -0.08, 0.204]},
+        }
+        g_cab = compute_spatial_relations(cabinet_objs)
+        self.assertNotIn('black bowl', g_cab['per_object'])  # deduplicated alias
+        self.assertTrue(any('black bowl#0 on_top_of wooden cabinet#0' in r for r in g_cab['relations']))
+        self.assertTrue(any('black bowl#1 inside_compartment_of wooden cabinet#0' in r for r in g_cab['relations']))
+
+        # Task 0 between scenario: bowl#0 lies cleanly between plate#0 and white cup#0
+        between_objs = {
+            'plate#0': {'bbox_min_xyz': [0.65, 0.14, 0.0], 'bbox_max_xyz': [0.77, 0.26, 0.01]},
+            'white cup#0': {'bbox_min_xyz': [0.43, 0.16, 0.0], 'bbox_max_xyz': [0.51, 0.24, 0.05]},
+            'black bowl#0': {'bbox_min_xyz': [0.54, 0.15, 0.0], 'bbox_max_xyz': [0.64, 0.25, 0.04]},
+            'black bowl#1': {'bbox_min_xyz': [0.54, -0.20, 0.0], 'bbox_max_xyz': [0.64, -0.10, 0.04]},
+        }
+        g_btw = compute_spatial_relations(between_objs)
+        self.assertTrue(any('black bowl#0 between' in r for r in g_btw['between_relations']))
+        self.assertFalse(any('black bowl#1 between' in r for r in g_btw['between_relations']))
+
+    def test_transactional_skill_validation_and_plan_admission(self):
+        profile = default_libero_panda_profile()
+        n1, a1 = validate_libero_skill_call(profile, 'execute_grasp_transaction', {'arm': 'primary', 'target': 'black bowl#1', 'max_retries': 3})
+        self.assertEqual(n1, 'execute_grasp_transaction')
+        self.assertEqual(a1['max_retries'], 3)
+        n2, a2 = validate_libero_skill_call(profile, 'execute_place_transaction', {'arm': 'primary', 'target': 'plate', 'held_object': 'black bowl#1', 'clearance_m': 0.055})
+        self.assertEqual(n2, 'execute_place_transaction')
+        self.assertAlmostEqual(a2['clearance_m'], 0.055)
+        with self.assertRaises(ValueError):
+            validate_libero_skill_call(profile, 'execute_grasp_transaction', {'arm': 'primary', 'target': 'bowl', 'max_retries': 9})
+        with self.assertRaises(ValueError):
+            validate_libero_skill_call(profile, 'execute_place_transaction', {'arm': 'primary', 'target': 'plate', 'clearance_m': 0.50})
+
+        sys = LiberoSystem('ep_v3')
+        accepted = sys.set_plan({
+            'nodes': [
+                {'id': 'g1', 'skill': {'name': 'execute_grasp_transaction', 'arguments': {'arm': 'primary', 'target': 'black bowl#1'}}, 'depends_on': []},
+                {'id': 'p1', 'skill': {'name': 'execute_place_transaction', 'arguments': {'arm': 'primary', 'target': 'plate', 'held_object': 'black bowl#1'}}, 'depends_on': ['g1']},
+            ]
+        })
+        self.assertEqual(len(accepted['nodes']), 2)
+
+    def test_far_side_rim_preference_and_place_orientation_preservation(self):
+        class DummyEp:
+            id = 'ep_geom'
+            gripper = 1.0
+            directory = Path(tempfile.mkdtemp())
+
+        backend = LiberoBackend(DummyEp(), evaluation=False)
+        drawer_bowl = {
+            'position_xyz': [0.74, -0.13, 0.18],
+            'bbox_min_xyz': [0.69, -0.18, 0.16],
+            'bbox_max_xyz': [0.79, -0.08, 0.204],
+            'extent_xyz': [0.10, 0.10, 0.044],
+        }
+        cands = backend._build_grasp_candidates('black bowl#1', drawer_bowl, max_candidates=4)
+        self.assertEqual(cands[0]['candidate_key'], 'black bowl#1:rim_minus_x')
+
+        # Simulate holding with rim_minus_x orientation & offset
+        backend.held_hint = 'black bowl#1'
+        backend.active_grasp_offset_xy = [-0.04, 0.0]
+        backend.active_grasp_quat_wxyz = [0.0, 0.707107, 0.707107, 0.0]
+        plate = {
+            'position_xyz': [0.70, 0.20, 0.004],
+            'bbox_min_xyz': [0.64, 0.14, -0.002],
+            'bbox_max_xyz': [0.76, 0.26, 0.010],
+            'extent_xyz': [0.12, 0.12, 0.012],
+        }
+        pcands = backend._build_place_candidates('plate', plate, clearance_m=0.055)
+        self.assertEqual(len(pcands), 2)
+        self.assertEqual(pcands[0]['quat_wxyz'], [0.0, 0.707107, 0.707107, 0.0])
+        self.assertAlmostEqual(pcands[0]['contact_xyz'][0], 0.66, places=3)
+        self.assertAlmostEqual(pcands[0]['contact_xyz'][1], 0.20, places=3)
+        # Fallback candidate rotated to default yaw must rotate (-0.04, 0) -> (0, +0.04) or (0, -0.04) keeping radius 0.04m
+        self.assertAlmostEqual(
+            float(np.linalg.norm(np.array(pcands[1]['applied_grasp_offset_xy']))),
+            0.04,
+            places=3,
+        )
 
 
 if __name__ == '__main__':
