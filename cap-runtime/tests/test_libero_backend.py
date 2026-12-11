@@ -11,6 +11,7 @@ from agentic_cap.libero_backend import (
     LiberoBackend,
     LiberoEpisode,
     LiberoSystem,
+    _render_crop_sheet,
     libero_system_description,
     validate_libero_goal,
     validate_libero_skill_call,
@@ -283,6 +284,30 @@ class LiberoUnitTest(unittest.TestCase):
         v_hold = backend.verify({'all': [{'predicate': 'holding', 'object': 'soup can#0'}]}, snap_wide_hold)
         self.assertEqual(v_hold['status'], 'verified')
         self.assertEqual(v_hold['conditions'][0]['reason'], 'proprioceptive_jaw_width_and_lift_confirmed')
+
+        # Active multi-view wrist fallback: if overview misses short can inside opaque tall basket (only seeing another can elsewhere), wrist top-down confirms!
+        other_can = [{'position_xyz': [0.45, -0.25, 0.05], 'bbox_min_xyz': [0.42, -0.28, 0.0], 'bbox_max_xyz': [0.48, -0.22, 0.10]}]
+        with mock.patch.object(
+            backend,
+            '_segment_instances',
+            side_effect=[('agentview', None, other_can), ('agentview', None, basket), ('robot0_eye_in_hand', None, can_in)],
+        ):
+            v_wrist = backend.verify(goal, snap_open)
+        self.assertEqual(v_wrist['status'], 'verified')
+
+    def test_render_crop_sheet_generates_zoomed_contact_sheet(self):
+        rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+        rgb[100:220, 120:180] = (200, 40, 40)
+        rgb[150:260, 300:360] = (40, 180, 80)
+        insts = [
+            {'uv_bbox': [120, 100, 180, 220], 'score': 0.85, 'extent_xyz': [0.05, 0.05, 0.14]},
+            {'uv_bbox': [300, 150, 360, 260], 'score': 0.72, 'extent_xyz': [0.06, 0.06, 0.08]},
+        ]
+        out_path = Path(tempfile.mkdtemp()) / 'crops.png'
+        res = _render_crop_sheet(rgb, insts, out_path)
+        self.assertEqual(res, out_path)
+        self.assertTrue(out_path.exists())
+        self.assertGreater(out_path.stat().st_size, 500)
 
 
 if __name__ == '__main__':

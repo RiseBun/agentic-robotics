@@ -198,6 +198,47 @@ def _render_som_image(rgb, instances, out_path):
     img.save(out_path)
 
 
+def _render_crop_sheet(rgb, instances, out_path, tile_size=192):
+    """Render a side-by-side zoomed high-res crop contact sheet (#0, #1, ...) strictly from public SAM3 masks."""
+    if not instances:
+        return None
+    img = Image.fromarray(np.asarray(rgb, dtype=np.uint8)).convert('RGB')
+    iw, ih = img.size
+    palette = [(255, 80, 80), (50, 225, 100), (70, 165, 255), (255, 205, 45), (225, 95, 245), (80, 230, 220)]
+    n = len(instances)
+    cols = min(3, n)
+    rows = (n + cols - 1) // cols
+    hdr_h = 22
+    pad_px = 6
+    cw = cols * (tile_size + pad_px) + pad_px
+    ch = rows * (tile_size + hdr_h + pad_px) + pad_px
+    sheet = Image.new('RGB', (cw, ch), (18, 20, 24))
+    draw = ImageDraw.Draw(sheet)
+    for idx, inst in enumerate(instances):
+        x0, y0, x1, y1 = inst['uv_bbox']
+        bw, bh = max(8, x1 - x0), max(8, y1 - y0)
+        mx, my = int(bw * 0.25) + 4, int(bh * 0.25) + 4
+        cx0, cy0 = max(0, x0 - mx), max(0, y0 - my)
+        cx1, cy1 = min(iw, x1 + mx), min(ih, y1 + my)
+        crop = img.crop((cx0, cy0, max(cx0 + 4, cx1), max(cy0 + 4, cy1)))
+        # Preserve aspect ratio inside tile_size x tile_size
+        scale = min(tile_size / max(1, crop.width), tile_size / max(1, crop.height))
+        nw, nh = max(8, int(round(crop.width * scale))), max(8, int(round(crop.height * scale)))
+        crop_resized = crop.resize((nw, nh), Image.Resampling.LANCZOS)
+        r, c = divmod(idx, cols)
+        ox = pad_px + c * (tile_size + pad_px)
+        oy = pad_px + r * (tile_size + hdr_h + pad_px)
+        color = palette[idx % len(palette)]
+        draw.rectangle([ox, oy, ox + tile_size, oy + hdr_h + tile_size], outline=color, width=2)
+        ext = inst.get('extent_xyz') or [0.0, 0.0, 0.0]
+        label = f"#{idx} s={inst.get('score', 0):.2f} {ext[0]*100:.0f}x{ext[1]*100:.0f}x{ext[2]*100:.0f}cm"
+        draw.rectangle([ox + 1, oy + 1, ox + tile_size - 1, oy + hdr_h], fill=(28, 32, 38))
+        draw.text((ox + 5, oy + 5), label, fill=color)
+        sheet.paste(crop_resized, (ox + (tile_size - nw) // 2, oy + hdr_h + (tile_size - nh) // 2))
+    sheet.save(out_path)
+    return out_path
+
+
 def libero_system_description(profile=None, task_meta=None):
     resolved = copy.deepcopy(profile) if profile is not None else default_libero_panda_profile()
     desc = dict(
@@ -583,8 +624,8 @@ class LiberoBackend:
             self._ensure_libero_config()
             from cap_harness.libero.adapter import LiberoAdapter
             self.adapter = LiberoAdapter(
-                camera_height=240,
-                camera_width=320,
+                camera_height=int(payload.get('camera_height', 480)),
+                camera_width=int(payload.get('camera_width', 640)),
                 horizon=20000,
                 init_mode=init_mode,
             )
@@ -756,7 +797,7 @@ class LiberoBackend:
         # Reject near-zero confidence hallucinations (e.g. rare words like "ramekin" scoring 0.0002)
         if pixel_uv is None and top_score < MIN_SAM3_SCORE:
             return cam_key, cam, []
-        min_score = max(MIN_SAM3_SCORE, top_score * 0.35) if pixel_uv is None else 0.0
+        min_score = max(MIN_SAM3_SCORE, top_score * 0.25) if pixel_uv is None else 0.0
         kept = []
         for s in res.segmentations:
             if float(s.score) < min_score and (pixel_uv is None or len(kept) >= 1):
@@ -771,7 +812,7 @@ class LiberoBackend:
             geom['camera'] = cam_key
             geom['mask'] = mask
             kept.append(geom)
-            if len(kept) >= 4:
+            if len(kept) >= 6:
                 break
         return cam_key, cam, kept
 
@@ -976,27 +1017,42 @@ class LiberoBackend:
 
                 best_dist = 999.0
                 matched = None
-                for inst in obj_insts:
-                    olo = np.asarray(inst['bbox_min_xyz'], dtype=np.float64)
-                    ohi = np.asarray(inst['bbox_max_xyz'], dtype=np.float64)
-                    oc = (olo + ohi) / 2.0
-                    xy_d = float(np.linalg.norm(oc[:2] - sup_center[:2]))
-                    if xy_d < best_dist:
-                        best_dist = xy_d
-                    if pred == 'inside':
-                        in_xy = bool(
-                            (sup_lo[0] - 0.035 <= oc[0] <= sup_hi[0] + 0.035)
-                            and (sup_lo[1] - 0.035 <= oc[1] <= sup_hi[1] + 0.035)
-                        )
-                        z_ok = (olo[2] <= sup_hi[2] + 0.075) and (ohi[2] >= sup_lo[2] - 0.020)
-                        if (in_xy or xy_d <= xy_tol) and z_ok:
-                            matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
-                            break
-                    else:
-                        z_ok = (olo[2] <= sup_hi[2] + 0.060) and (ohi[2] >= sup_lo[2] - 0.015)
-                        if xy_d <= xy_tol and z_ok:
-                            matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
-                            break
+
+                def _match_instances(cand_insts):
+                    nonlocal best_dist
+                    for inst in cand_insts:
+                        olo = np.asarray(inst['bbox_min_xyz'], dtype=np.float64)
+                        ohi = np.asarray(inst['bbox_max_xyz'], dtype=np.float64)
+                        oc = (olo + ohi) / 2.0
+                        xy_d = float(np.linalg.norm(oc[:2] - sup_center[:2]))
+                        if xy_d < best_dist:
+                            best_dist = xy_d
+                        if pred == 'inside':
+                            in_xy = bool(
+                                (sup_lo[0] - 0.035 <= oc[0] <= sup_hi[0] + 0.035)
+                                and (sup_lo[1] - 0.035 <= oc[1] <= sup_hi[1] + 0.035)
+                            )
+                            z_ok = (olo[2] <= sup_hi[2] + 0.075) and (ohi[2] >= sup_lo[2] - 0.020)
+                            if (in_xy or xy_d <= xy_tol) and z_ok:
+                                return (inst, xy_d, float(olo[2] - sup_hi[2]))
+                        else:
+                            z_ok = (olo[2] <= sup_hi[2] + 0.060) and (ohi[2] >= sup_lo[2] - 0.015)
+                            if xy_d <= xy_tol and z_ok:
+                                return (inst, xy_d, float(olo[2] - sup_hi[2]))
+                    return None
+
+                matched = _match_instances(obj_insts)
+                # Active multi-view check for tall opaque containers (e.g. wicker basket blocking side overview):
+                # look straight down via wrist camera (robot0_eye_in_hand) if overview missed the object inside!
+                if matched is None and pred == 'inside':
+                    try:
+                        _, _, wrist_insts = self._segment_instances(_base_query(obj), 'wrist')
+                        if wrist_insts:
+                            matched = _match_instances(wrist_insts)
+                            if matched is not None:
+                                obj_insts = list(obj_insts) + list(wrist_insts)
+                    except Exception:
+                        pass
                 if matched is not None:
                     inst, xy_d, z_gap = matched
                     # Anti-false-positive check: if target object started far from support/container, ensure
@@ -1299,6 +1355,12 @@ class LiberoBackend:
                 _render_som_image(cam.rgb, insts, e.directory / som_ref)
             except Exception:
                 som_ref = None
+            crop_ref = f'crops-{b.tick:06d}.png'
+            try:
+                if _render_crop_sheet(cam.rgb, insts, e.directory / crop_ref) is None:
+                    crop_ref = None
+            except Exception:
+                crop_ref = None
             public_instances = []
             with b._obs_lock:
                 for idx, inst in enumerate(insts):
@@ -1331,6 +1393,7 @@ class LiberoBackend:
                 query=a['query'],
                 camera=cam_key,
                 som_image_ref=som_ref,
+                crop_image_ref=crop_ref,
                 instance_count=len(public_instances),
                 position_xyz=primary['position_xyz'],
                 bbox_min_xyz=primary['bbox_min_xyz'],
@@ -1392,12 +1455,24 @@ class LiberoBackend:
         def prim_look_at(target_xyz, camera=None, distance_m=None):
             a = _guard('look_at', {k: v for k, v in dict(target_xyz=target_xyz, camera=camera, distance_m=distance_m).items() if v is not None})
             target = np.asarray(a['target_xyz'], dtype=np.float64)
-            cam_pose = target + np.array([0.0, 0.0, float(a.get('distance_m', 0.35))])
+            cam_pose = target + np.array([0.0, 0.0, float(a.get('distance_m', 0.25))])
+            cam_pose[2] = float(min(0.58, max(0.14, cam_pose[2])))
             _check_in_workspace(cam_pose.tolist(), e.profile, 'look_at_pose')
             traj = b._plan_pose(segment, cam_pose, np.array([0.0, 1.0, 0.0, 0.0]))
             b._move_trajectory(segment, traj)
             snap = e.observe()
-            return _finish('look_at', dict(status='verified', camera=a.get('camera') or 'wrist', tcp_xyz=snap.get('tcp_xyz')))
+            wrist_ref = f'lookat-wrist-{b.tick:06d}.png'
+            try:
+                _, wcam = b._get_camera('wrist')
+                Image.fromarray(np.asarray(wcam.rgb, dtype=np.uint8)).save(e.directory / wrist_ref)
+            except Exception:
+                wrist_ref = snap.get('wrist_image_ref')
+            return _finish('look_at', dict(
+                status='verified',
+                camera=a.get('camera') or 'wrist',
+                tcp_xyz=snap.get('tcp_xyz'),
+                wrist_image_ref=wrist_ref,
+            ))
 
         def prim_move_free(arm, target_xyz, target_wxyz, exclude_object=None, held_bounds_xyz=None, speed_scale=None):
             a = _guard('move_free', {k: v for k, v in dict(

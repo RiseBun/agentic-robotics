@@ -50,8 +50,9 @@ You MUST solve the task using ONLY the registered primitives below. Never invent
 Registered Primitives:
 [Perception & Grounding]
 1. localize_3d: {"query": string, "camera"?: "overview"|"wrist"}
-   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 4 instances (id like "object#0", "object#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, same_or_overlapping_with) computed strictly from public RGB-D geometry.
+   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 6 instances (id like "object#0", "object#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, a ZOOMED high-resolution candidate crop contact sheet showing each candidate #0, #1, ... side-by-side with its 3D dimensions (WxDxH cm), AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, same_or_overlapping_with) computed strictly from public RGB-D geometry.
 2. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
+   - Moves the wrist camera directly over target_xyz and returns a close-up wrist RGB image! Use this whenever a zoomed overview crop is still ambiguous (e.g. similar bottles/cans/packages where you need to read fine details or labels).
 
 [Contracted Self-Healing Transactional Primitives — PREFERRED for pick-and-place!]
 3. execute_grasp_transaction: {"arm": "primary", "target": string, "max_retries"?: 1..4}
@@ -70,11 +71,12 @@ Registered Primitives:
 10. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
 11. verify_state: {"predicates": [{"predicate": "holding"|"on"|"inside"|"empty_gripper"|"moved", ...}]}
 
-Recommended Workflow (fast, 4-6 decisions total!):
-1. Localize the target object AND the destination using SIMPLE VISUAL queries (color + shape/category, e.g. "black bowl", "plate", "basket", "red bottle", "white box", "soup can", "wooden cabinet", "stove" — avoid rare brand/jargon words!).
-   - IMPORTANT: If localize_3d returns status="unknown", OR if spatial_relations reports "same_or_overlapping_with" an already-localized different object, DO NOT GUESS! Retry localize_3d with a simpler visual description (color + basic shape, e.g. "box", "white cup", "bottle", "can") before grasping!
-2. Whenever multiple identical objects exist (e.g. "object#0", "object#1"), ALSO localize the spatial landmark(s) mentioned in the instruction. Read the deterministic spatial_relations graph (relations & between_relations) AND 3D z_range TOGETHER with the Set-of-Mark (#0, #1, ...) image to pick the EXACT target ID!
-   - Preposition grounding rule (strictly match the spatial_relations graph!):
+Recommended Workflow (fast, 4-7 decisions total!):
+1. Localize the target object AND the destination using SIMPLE VISUAL queries (color + shape/category, e.g. "black bowl", "plate", "basket", "bottle", "can", "box", "wooden cabinet", "stove" — avoid rare brand/jargon words!).
+   - IMPORTANT: If localize_3d returns status="unknown", OR if spatial_relations reports "same_or_overlapping_with" an already-localized different object, DO NOT GUESS and DO NOT REPEAT the same failed query! Immediately retry with a DIFFERENT broader visual category (e.g. "box", "bottle", "can", "white cup", "container") so you can inspect all candidates in the zoomed crop sheet!
+2. Carefully inspect the ZOOMED candidate crop contact sheet (#0, #1, #2, ...) to read package labels, colors, shapes, and 3D dimensions (WxDxH cm) before choosing an instance!
+   - If two similar items (e.g. two bottles or two cans) cannot be confidently distinguished from the zoomed overview crop, call look_at(target_xyz=..., camera="wrist", distance_m=0.22) on the top candidate to inspect its label up close before grasping!
+   - Whenever multiple identical objects exist and the instruction specifies a spatial relation, ALSO localize the spatial landmark(s) and strictly match spatial_relations:
      * "in / inside / in the top layer / in the drawer of X" -> pick the instance with "inside_compartment_of X" (inside X's 3D z-range, NOT "on_top_of X"!).
      * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface; also check z_range is elevated above tabletop!).
      * "between X and Y" -> localize both X and Y and pick the instance listed in between_relations!
@@ -290,6 +292,10 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
   let totalCompletionTokens = 0;
   let totalLlmMs = 0;
   let lastSomRef = null;
+  let lastCropRef = null;
+  let lastWristRef = null;
+  const failedQueries = new Set();
+  let lastHadRepeatQuery = false;
   let targetObjAlias = null; // e.g. "black bowl#1" or "red bottle#0" once the agent chooses an instance
   let destObjAlias = null;   // e.g. "plate#0" or "basket#0" once the agent places onto/into it
 
@@ -306,6 +312,8 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
 
     const overviewUrl = obs.image_ref ? await fetchImageDataUrl(baseUrl, token, epId, obs.image_ref) : null;
     const somUrl = lastSomRef ? await fetchImageDataUrl(baseUrl, token, epId, lastSomRef) : null;
+    const cropUrl = (args.mode === "verified_v3" && lastCropRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastCropRef) : null;
+    const wristUrl = (args.mode === "verified_v3" && lastWristRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastWristRef) : null;
 
     const stateSummary = {
       step,
@@ -327,12 +335,27 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     };
 
     const userContent = [];
-    if (overviewUrl) userContent.push({ type: "image_url", image_url: { url: overviewUrl } });
-    if (somUrl) userContent.push({ type: "image_url", image_url: { url: somUrl } });
+    const imgNotes = [];
+    if (overviewUrl) {
+      userContent.push({ type: "image_url", image_url: { url: overviewUrl } });
+      imgNotes.push(`Image ${userContent.length}: live overview RGB`);
+    }
+    if (somUrl) {
+      userContent.push({ type: "image_url", image_url: { url: somUrl } });
+      imgNotes.push(`Image ${userContent.length}: Set-of-Mark (#0, #1, ...) overlay from localize_3d`);
+    }
+    if (cropUrl) {
+      userContent.push({ type: "image_url", image_url: { url: cropUrl } });
+      imgNotes.push(`Image ${userContent.length}: ZOOMED high-resolution candidate crop contact sheet (#0, #1, ... with WxDxH cm)`);
+    }
+    if (wristUrl) {
+      userContent.push({ type: "image_url", image_url: { url: wristUrl } });
+      imgNotes.push(`Image ${userContent.length}: close-up WRIST camera image from look_at`);
+    }
     userContent.push({
       type: "text",
       text: `Current observation (robot_base frame):\n${JSON.stringify(stateSummary)}\n` +
-        (somUrl ? `Note: The second image is the latest Set-of-Mark (#0, #1, ...) overlay from localize_3d.\n` : "") +
+        (imgNotes.length > 1 ? `Attached images: ${imgNotes.join(" | ")}.\n` : "") +
         `Choose the next single primitive or finish. Output strictly one JSON object.`,
     });
 
@@ -344,7 +367,9 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
 
     let llm;
     try {
-      llm = await callVllm(args.vllmUrl, args.model, messages, lastHadParseError ? 0.2 : 0.0);
+      const temp = (lastHadParseError || lastHadRepeatQuery) ? 0.25 : 0.0;
+      llm = await callVllm(args.vllmUrl, args.model, messages, temp);
+      lastHadRepeatQuery = false;
     } catch (err) {
       trace.push({ step, error: `vllm_error: ${err.message}` });
       finalStatus = "llm_error";
@@ -451,6 +476,18 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       history.push({ role: "user", content: `Primitive verify_state is not available in baseline mode. Choose an action/perception primitive or finish.` });
       continue;
     }
+    if (prim.name === "localize_3d" && args.mode === "verified_v3") {
+      const qKey = `${String(prim.arguments?.query || "").trim().toLowerCase()}|${prim.arguments?.camera || "overview"}`;
+      if (failedQueries.has(qKey)) {
+        lastHadRepeatQuery = true;
+        trace.push({ step, reasoning: parsed.reasoning || null, primitive: prim.name, arguments: prim.arguments, error: "duplicate_failed_query_blocked", elapsedMs: llm.elapsedMs });
+        history.push({
+          role: "user",
+          content: `QUERY GUARD: localize_3d(${JSON.stringify(prim.arguments)}) ALREADY returned no detections earlier! Do NOT repeat failed queries. Use a DIFFERENT broader visual category (e.g. "box", "bottle", "can", "package", "container") or select from already localized_objects: ${JSON.stringify(Object.keys(obs.localized_objects || {}))}.`,
+        });
+        continue;
+      }
+    }
     if (
       ((prim.name === "propose_contact" && prim.arguments?.mode === "grasp") || prim.name === "execute_grasp_transaction") &&
       typeof prim.arguments?.target === "string"
@@ -485,10 +522,20 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       if (["verify_state", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
         verifyStateFails += 1;
       }
-      if (prim.name === "localize_3d" && pres.som_image_ref) {
-        lastSomRef = pres.som_image_ref;
+      if (prim.name === "localize_3d") {
+        if (pres.status !== "verified") {
+          const qKey = `${String(prim.arguments?.query || "").trim().toLowerCase()}|${prim.arguments?.camera || "overview"}`;
+          failedQueries.add(qKey);
+        }
+        if (pres.som_image_ref) lastSomRef = pres.som_image_ref;
+        if (pres.crop_image_ref) lastCropRef = pres.crop_image_ref;
+      } else if (prim.name === "look_at") {
+        if (pres.wrist_image_ref) lastWristRef = pres.wrist_image_ref;
       } else if (["move_free", "move_compliant", "retract_safe", "control_ee", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name)) {
-        lastSomRef = null; // clear stale SoM after physical motion
+        lastSomRef = null; // clear stale SoM/crops after physical motion
+        lastCropRef = null;
+        lastWristRef = null;
+        failedQueries.clear();
       }
       trace.push({
         step,
