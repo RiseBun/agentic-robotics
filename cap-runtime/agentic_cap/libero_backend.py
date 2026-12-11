@@ -32,7 +32,7 @@ from .robot_primitives import (
 )
 
 LIBERO_LIMITS = dict(decisions=28, calls=90, motion_steps=6000, wall_seconds=600)
-VALID_PREDICATES = {'holding', 'on', 'empty_gripper', 'moved'}
+VALID_PREDICATES = {'holding', 'on', 'inside', 'empty_gripper', 'moved'}
 ID_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
 
 TRANSACTIONAL_PRIMITIVE_SPECS = {
@@ -50,10 +50,10 @@ TRANSACTIONAL_PRIMITIVE_SPECS = {
     'execute_place_transaction': dict(
         family='transactional_macro',
         kind='primitive',
-        description='Atomic center-aligned placement transaction (approach -> narrow-corridor descend -> release -> retract -> 3-valued on+empty_gripper check with active occlusion retry).',
+        description='Atomic center-aligned placement transaction (approach -> narrow-corridor descend -> release -> retract -> 3-valued on/inside + empty_gripper check with active occlusion retry).',
         required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
         parameters=['arm', 'target'],
-        optional_parameters=['held_object', 'clearance_m'],
+        optional_parameters=['held_object', 'clearance_m', 'relation'],
         requires=[],
         ensures=[],
         effects=[],
@@ -95,6 +95,9 @@ def validate_libero_skill_call(profile, name, arguments):
                 if not isinstance(c, (int, float)) or isinstance(c, bool) or not 0.03 <= float(c) <= 0.20:
                     raise ValueError('clearance_m must be in [0.03, 0.20]')
                 args['clearance_m'] = float(c)
+            if 'relation' in args:
+                if args['relation'] not in {'on', 'inside'}:
+                    raise ValueError('relation must be "on" or "inside"')
         return name, args
     return validate_primitive_call(profile, name, arguments)
 
@@ -251,6 +254,13 @@ def validate_libero_condition(condition):
         if not isinstance(obj, str) or not obj.strip() or not isinstance(sup, str) or not sup.strip() or obj.strip() == sup.strip():
             raise ValueError('on requires distinct non-empty object and support strings')
         return dict(predicate='on', object=obj.strip(), support=sup.strip())
+    if pred == 'inside':
+        if set(condition) != {'predicate', 'object', 'container'}:
+            raise ValueError('inside requires object and container strings')
+        obj, cont = condition.get('object'), condition.get('container')
+        if not isinstance(obj, str) or not obj.strip() or not isinstance(cont, str) or not cont.strip() or obj.strip() == cont.strip():
+            raise ValueError('inside requires distinct non-empty object and container strings')
+        return dict(predicate='inside', object=obj.strip(), container=cont.strip())
     if pred == 'moved':
         extra = set(condition) - {'predicate', 'object', 'min_distance_m'}
         if extra or not isinstance(condition.get('object'), str) or not condition['object'].strip():
@@ -928,9 +938,9 @@ class LiberoBackend:
                                             gripper_normalized=grip_norm, prior_xyz=prior_xyz.tolist()))
                 else:
                     results.append(dict(condition=cond, status='unknown', reason='no_pre_grasp_reference_for_thin_object'))
-            elif pred == 'on':
+            elif pred in ('on', 'inside'):
                 obj = cond['object']
-                sup = cond['support']
+                sup = cond['support'] if pred == 'on' else cond['container']
                 grip_norm = snapshot.get('gripper_normalized')
                 cmd = snapshot.get('last_gripper_command')
                 if cmd != 'open' or (grip_norm is not None and grip_norm < 0.70):
@@ -940,7 +950,7 @@ class LiberoBackend:
                 _, _, obj_insts = self._segment_instances(_base_query(obj), 'overview')
                 _, _, sup_insts = self._segment_instances(_base_query(sup), 'overview')
                 if not sup_insts:
-                    # Fallback to previously cached static support surface if currently partially occluded
+                    # Fallback to previously cached static support/container if currently partially occluded
                     with self._obs_lock:
                         cached_sup = self.objects.get(sup) or self.objects.get(_base_query(sup))
                     if cached_sup is not None:
@@ -949,7 +959,7 @@ class LiberoBackend:
                     results.append(dict(condition=cond, status='unknown', reason='fresh_segmentation_unavailable',
                                         object_detections=len(obj_insts), support_detections=len(sup_insts)))
                     continue
-                # Pick support instance closest to cached support if known, else top-scored
+                # Pick support/container instance closest to cached support if known, else top-scored
                 with self._obs_lock:
                     cached_sup = self.objects.get(sup) or self.objects.get(_base_query(sup))
                     prior_obj = self.baselines.get(obj) or self.baselines.get(_base_query(obj))
@@ -973,14 +983,24 @@ class LiberoBackend:
                     xy_d = float(np.linalg.norm(oc[:2] - sup_center[:2]))
                     if xy_d < best_dist:
                         best_dist = xy_d
-                    z_ok = (olo[2] <= sup_hi[2] + 0.060) and (ohi[2] >= sup_lo[2] - 0.015)
-                    if xy_d <= xy_tol and z_ok:
-                        matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
-                        break
+                    if pred == 'inside':
+                        in_xy = bool(
+                            (sup_lo[0] - 0.035 <= oc[0] <= sup_hi[0] + 0.035)
+                            and (sup_lo[1] - 0.035 <= oc[1] <= sup_hi[1] + 0.035)
+                        )
+                        z_ok = (olo[2] <= sup_hi[2] + 0.075) and (ohi[2] >= sup_lo[2] - 0.020)
+                        if (in_xy or xy_d <= xy_tol) and z_ok:
+                            matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
+                            break
+                    else:
+                        z_ok = (olo[2] <= sup_hi[2] + 0.060) and (ohi[2] >= sup_lo[2] - 0.015)
+                        if xy_d <= xy_tol and z_ok:
+                            matched = (inst, xy_d, float(olo[2] - sup_hi[2]))
+                            break
                 if matched is not None:
                     inst, xy_d, z_gap = matched
-                    # Anti-false-positive check: if target object started far from support, ensure
-                    # its original 3D resting spot was actually cleared (prevents confusing two identical bowls!).
+                    # Anti-false-positive check: if target object started far from support/container, ensure
+                    # its original 3D resting spot was actually cleared (prevents confusing two identical instances!).
                     if prior_obj is not None:
                         p_xyz = np.asarray(prior_obj, dtype=np.float64)
                         if float(np.linalg.norm(p_xyz[:2] - sup_center[:2])) > 0.08:
@@ -997,13 +1017,15 @@ class LiberoBackend:
                                 ))
                                 continue
                     results.append(dict(
-                        condition=cond, status='verified', reason='public_rgbd_object_on_support',
+                        condition=cond, status='verified',
+                        reason='public_rgbd_object_inside_container' if pred == 'inside' else 'public_rgbd_object_on_support',
                         xy_distance_m=round(xy_d, 4), z_gap_m=round(z_gap, 4),
                         object_center_xyz=inst['position_xyz'], support_center_xyz=sup_center.tolist(),
                     ))
                 else:
                     results.append(dict(
-                        condition=cond, status='failed', reason='object_not_on_support',
+                        condition=cond, status='failed',
+                        reason='object_not_inside_container' if pred == 'inside' else 'object_not_on_support',
                         closest_xy_distance_m=round(best_dist, 4), xy_tolerance_m=round(xy_tol, 4),
                         detected_object_centers=[i['position_xyz'] for i in obj_insts],
                         support_center_xyz=sup_center.tolist(),
@@ -1145,7 +1167,7 @@ class LiberoBackend:
                     provider=f'measured_rim_geometry:{tag}',
                 ))
         else:
-            gz = float(max(lo[2] + 0.012, hi[2] - min(0.02, ez * 0.4)))
+            gz = float(max(lo[2] + 0.012, hi[2] - min(0.045, ez * 0.35)))
             for idx, (q, tag) in enumerate(([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x')):
                 candidates.append(dict(
                     candidate_key=f'{target}:{tag}',
@@ -1589,13 +1611,19 @@ class LiberoBackend:
                 verification=last_ver,
             ))
 
-        def prim_execute_place_transaction(arm, target, held_object=None, clearance_m=None):
+        def prim_execute_place_transaction(arm, target, held_object=None, clearance_m=None, relation=None):
             """Contracted center-aligned placement transaction with 3-valued verification and active occlusion retry."""
             a = _guard('execute_place_transaction', {k: v for k, v in dict(
-                arm=arm, target=target, held_object=held_object, clearance_m=clearance_m
+                arm=arm, target=target, held_object=held_object, clearance_m=clearance_m, relation=relation
             ).items() if v is not None})
             dest_name = a['target']
-            obj_name = a.get('held_object') or b.last_grasped_target or 'black bowl'
+            obj_name = a.get('held_object') or b.last_grasped_target or b.held_hint
+            rel = a.get('relation') or 'on'
+            if not obj_name:
+                return _finish('execute_place_transaction', dict(
+                    status='unknown', arm=a['arm'], target=dest_name,
+                    reason='missing_held_object_reference',
+                ))
             clearance = float(a.get('clearance_m', 0.055))
             entry = b._resolve_object_entry(dest_name)
             if entry is None:
@@ -1647,11 +1675,13 @@ class LiberoBackend:
             except Exception:
                 pass
 
-            # 5. Mandatory 3-valued public verification: on(obj, dest) AND empty_gripper
-            preds = [
-                {'predicate': 'on', 'object': obj_name, 'support': dest_name},
-                {'predicate': 'empty_gripper'},
-            ]
+            # 5. Mandatory 3-valued public verification: on/inside(obj, dest) AND empty_gripper
+            place_pred = (
+                {'predicate': 'inside', 'object': obj_name, 'container': dest_name}
+                if rel == 'inside'
+                else {'predicate': 'on', 'object': obj_name, 'support': dest_name}
+            )
+            preds = [place_pred, {'predicate': 'empty_gripper'}]
             snap_post = e.observe()
             ver = b.verify({'all': preds}, snap_post)
             active_occlusion_retried = False

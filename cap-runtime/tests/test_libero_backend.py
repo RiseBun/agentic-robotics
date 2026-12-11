@@ -221,6 +221,51 @@ class LiberoUnitTest(unittest.TestCase):
             places=3,
         )
 
+    def test_overlapping_cross_query_detection_warns_instead_of_next_to(self):
+        # Cross-query duplicate detection (e.g. 'gray bowl' re-segmenting 'black bowl') must warn same_or_overlapping_with
+        dup_objs = {
+            'black bowl#0': {'bbox_min_xyz': [0.66, -0.01, 0.01], 'bbox_max_xyz': [0.76, 0.09, 0.06]},
+            'gray bowl#0': {'bbox_min_xyz': [0.661, -0.009, 0.01], 'bbox_max_xyz': [0.759, 0.091, 0.06]},
+        }
+        g = compute_spatial_relations(dup_objs)
+        self.assertTrue(any('same_or_overlapping_with' in r for r in g['relations']))
+        self.assertFalse(any('next_to' in r for r in g['relations']))
+
+    def test_inside_predicate_and_place_relation_validation(self):
+        profile = default_libero_panda_profile()
+        n, a = validate_libero_skill_call(
+            profile,
+            'execute_place_transaction',
+            {'arm': 'primary', 'target': 'basket#0', 'held_object': 'red bottle#0', 'relation': 'inside'},
+        )
+        self.assertEqual(n, 'execute_place_transaction')
+        self.assertEqual(a['relation'], 'inside')
+        with self.assertRaises(ValueError):
+            validate_libero_skill_call(profile, 'execute_place_transaction', {'arm': 'primary', 'target': 'basket#0', 'relation': 'under'})
+
+        class DummyEp:
+            id = 'ep_inside'
+            gripper = 1.0
+            directory = Path(tempfile.mkdtemp())
+
+        backend = LiberoBackend(DummyEp(), evaluation=False)
+        backend.baselines['soup can#0'] = [0.55, -0.15, 0.05]
+        goal = {'all': [{'predicate': 'inside', 'object': 'soup can#0', 'container': 'basket#0'}, {'predicate': 'empty_gripper'}]}
+        snap_open = {'gripper_normalized': 0.96, 'last_gripper_command': 'open', 'tcp_xyz': [0.68, 0.18, 0.24]}
+        can_in = [{'position_xyz': [0.68, 0.18, 0.06], 'bbox_min_xyz': [0.65, 0.15, 0.01], 'bbox_max_xyz': [0.71, 0.21, 0.11]}]
+        can_out = [{'position_xyz': [0.55, -0.15, 0.05], 'bbox_min_xyz': [0.52, -0.18, 0.0], 'bbox_max_xyz': [0.58, -0.12, 0.10]}]
+        basket = [{'position_xyz': [0.68, 0.18, 0.05], 'bbox_min_xyz': [0.58, 0.08, 0.0], 'bbox_max_xyz': [0.78, 0.28, 0.10]}]
+
+        with mock.patch.object(backend, '_segment_instances', side_effect=[('agentview', None, can_in), ('agentview', None, basket)]):
+            v_ok = backend.verify(goal, snap_open)
+        self.assertEqual(v_ok['status'], 'verified')
+        self.assertEqual(v_ok['conditions'][0]['reason'], 'public_rgbd_object_inside_container')
+
+        with mock.patch.object(backend, '_segment_instances', side_effect=[('agentview', None, can_out), ('agentview', None, basket)]):
+            v_fail = backend.verify(goal, snap_open)
+        self.assertEqual(v_fail['status'], 'failed')
+        self.assertEqual(v_fail['conditions'][0]['reason'], 'object_not_inside_container')
+
 
 if __name__ == '__main__':
     unittest.main()

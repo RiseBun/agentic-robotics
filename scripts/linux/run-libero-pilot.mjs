@@ -50,15 +50,16 @@ You MUST solve the task using ONLY the registered primitives below. Never invent
 Registered Primitives:
 [Perception & Grounding]
 1. localize_3d: {"query": string, "camera"?: "overview"|"wrist"}
-   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 4 instances (id like "black bowl#0", "black bowl#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, nearest) computed strictly from public RGB-D geometry.
+   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 4 instances (id like "object#0", "object#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, same_or_overlapping_with) computed strictly from public RGB-D geometry.
 2. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
 
 [Contracted Self-Healing Transactional Primitives — PREFERRED for pick-and-place!]
 3. execute_grasp_transaction: {"arm": "primary", "target": string, "max_retries"?: 1..4}
    - Executes a complete, self-healing S1 closed-loop grasp (open -> full-collision approach -> narrow-corridor descend -> close -> lift -> mandatory 3-valued holding verification).
-   - Automatically tries up to max_retries (default 3) collision-free rim/6-DoF grasp candidates, prunes failed candidates via a feasibility tabu cache, and tracks the exact grasp offset & orientation for center-aligned placement!
-4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20}
-   - Executes a complete, center-aligned S1 placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on+empty_gripper verification with automatic active occlusion retract retry if unknown).
+   - Automatically tries up to max_retries (default 3) collision-free rim/centroid/6-DoF grasp candidates, prunes failed candidates via a feasibility tabu cache, and tracks the exact grasp offset & orientation for center-aligned placement!
+4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20, "relation"?: "on"|"inside"}
+   - Executes a complete, center-aligned S1 placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on/inside + empty_gripper verification with automatic active occlusion retract retry if unknown).
+   - Use relation="inside" when placing into a container (e.g. basket, drawer, box), and relation="on" (default) when placing onto a support surface (e.g. plate, table, stove).
 
 [Atomic Universal Primitives — for custom recovery, pushing, pressing, or non-pick-place skills]
 5. propose_contact: {"target": string, "mode": "grasp"|"place"|"push"|"press", "max_candidates"?: 1..8}
@@ -67,18 +68,19 @@ Registered Primitives:
 8. rotate_tool: {"arm": "primary", "axis": "x"|"y"|"z", "angle_rad": number, "frame"?: "tool"|"world"}
 9. control_ee: {"arm": "primary", "command": "open"|"close"}
 10. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
-11. verify_state: {"predicates": [{"predicate": "holding"|"on"|"empty_gripper"|"moved", ...}]}
+11. verify_state: {"predicates": [{"predicate": "holding"|"on"|"inside"|"empty_gripper"|"moved", ...}]}
 
 Recommended Workflow (fast, 4-6 decisions total!):
-1. Localize the target object class AND the destination using SIMPLE VISUAL queries (e.g. "black bowl", "plate", "cookie box", "wooden cabinet", "stove", "white cup" — avoid rare jargon like "akita" or "ramekin"; if status="unknown", retry with a simpler visual query!).
-2. Whenever multiple identical objects exist (e.g. "black bowl#0", "black bowl#1"), ALSO localize the spatial landmark(s) mentioned in the instruction (e.g. "wooden cabinet", "white cup", "cookie box", "plate", "stove"). Then READ the deterministic spatial_relations graph (relations & between_relations) TOGETHER with the Set-of-Mark (#0, #1, ...) image to pick the EXACT target ID!
+1. Localize the target object AND the destination using SIMPLE VISUAL queries (color + shape/category, e.g. "black bowl", "plate", "basket", "red bottle", "white box", "soup can", "wooden cabinet", "stove" — avoid rare brand/jargon words!).
+   - IMPORTANT: If localize_3d returns status="unknown", OR if spatial_relations reports "same_or_overlapping_with" an already-localized different object, DO NOT GUESS! Retry localize_3d with a simpler visual description (color + basic shape, e.g. "box", "white cup", "bottle", "can") before grasping!
+2. Whenever multiple identical objects exist (e.g. "object#0", "object#1"), ALSO localize the spatial landmark(s) mentioned in the instruction. Read the deterministic spatial_relations graph (relations & between_relations) AND 3D z_range TOGETHER with the Set-of-Mark (#0, #1, ...) image to pick the EXACT target ID!
    - Preposition grounding rule (strictly match the spatial_relations graph!):
      * "in / inside / in the top layer / in the drawer of X" -> pick the instance with "inside_compartment_of X" (inside X's 3D z-range, NOT "on_top_of X"!).
-     * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface).
+     * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface; also check z_range is elevated above tabletop!).
      * "between X and Y" -> localize both X and Y and pick the instance listed in between_relations!
      * "next to X" -> pick the instance with "next_to X" (smallest xy_distance_m to X).
-3. Call execute_grasp_transaction(arm="primary", target="black bowl#1") — this handles approach, narrow-corridor descent, closing, lifting, local retry, and 3-valued holding verification in ONE step!
-4. Once execute_grasp_transaction returns status="verified", call execute_place_transaction(arm="primary", target="plate", held_object="black bowl#1").
+3. Call execute_grasp_transaction(arm="primary", target="<exact_id>") — this handles approach, narrow-corridor descent, closing, lifting, local retry, and 3-valued holding verification in ONE step!
+4. Once execute_grasp_transaction returns status="verified", call execute_place_transaction(arm="primary", target="<dest_id>", held_object="<exact_id>", relation="inside" or "on").
 5. Once execute_place_transaction returns status="verified", call finish immediately! If it returns "failed" or "unknown", diagnose from the verification message and recover (e.g., re-localize and retry).
 
 Reply with EXACTLY ONE JSON object (no markdown fences, no extra prose). Put "reasoning" FIRST so you explicitly verify the exact spatial_relations match before naming target:
@@ -213,12 +215,28 @@ async function callVllm(vllmUrl, model, messages, temperature = 0.0) {
 }
 
 function defaultGoalForTask(suite, taskId, language) {
-  // General structural goal extraction for LIBERO-Spatial ("Pick the akita black bowl ... and place it on the plate")
-  const lang = String(language || "").toLowerCase();
-  if (lang.includes("bowl") && lang.includes("plate")) {
+  // General structural goal extraction for open-vocabulary pick-and-place tasks (zero suite hardcoding)
+  const lang = String(language || "").trim().toLowerCase();
+  const inMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+(?:in|into|inside)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
+  if (inMatch) {
+    const container = inMatch[1].trim();
+    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
+    const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
     return {
       all: [
-        { predicate: "on", object: "black bowl", support: "plate" },
+        { predicate: "inside", object: obj, container },
+        { predicate: "empty_gripper" },
+      ],
+    };
+  }
+  const onMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+on(?:to)?\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
+  if (onMatch) {
+    const support = onMatch[1].trim();
+    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
+    const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
+    return {
+      all: [
+        { predicate: "on", object: obj, support },
         { predicate: "empty_gripper" },
       ],
     };
@@ -238,7 +256,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     task_id: taskId,
     seed,
     init_mode: "saved",
-    goal: { all: [{ predicate: "on", object: "black bowl", support: "plate" }, { predicate: "empty_gripper" }] },
+    goal: { all: [{ predicate: "empty_gripper" }] },
     limits: { decisions: Math.max(28, args.maxDecisions), calls: 90, motion_steps: 6000, wall_seconds: 420 },
   });
   const epId = created.id;
@@ -272,7 +290,8 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
   let totalCompletionTokens = 0;
   let totalLlmMs = 0;
   let lastSomRef = null;
-  let targetObjAlias = null; // e.g. "black bowl#1" once the agent chooses an instance
+  let targetObjAlias = null; // e.g. "black bowl#1" or "red bottle#0" once the agent chooses an instance
+  let destObjAlias = null;   // e.g. "plate#0" or "basket#0" once the agent places onto/into it
 
   // Compact sliding history of text turns (images only attached on latest user message to save tokens!)
   const history = [];
@@ -366,8 +385,16 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       }
 
       // Arm B: 3-valued public verification gate via runtime!
-      // If agent already identified a specific bowl instance (e.g. black bowl#1), verify using that instance so anti-FP checks the exact origin!
-      const verifyPreds = goal.all.map((c) => (c.predicate === "on" && targetObjAlias ? { ...c, object: targetObjAlias } : c));
+      // Verify using the exact public localized object & destination aliases so anti-FP checks the exact origin & open-vocab visual query!
+      const verifyPreds = goal.all.map((c) => {
+        if (c.predicate === "on") {
+          return { ...c, object: targetObjAlias || c.object, support: destObjAlias || c.support };
+        }
+        if (c.predicate === "inside") {
+          return { ...c, object: targetObjAlias || c.object, container: destObjAlias || c.container };
+        }
+        return c;
+      });
       let verRes;
       try {
         // Run verify_state through the runtime plan + skill execution so it's recorded cleanly in episode trace!
@@ -429,6 +456,12 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       typeof prim.arguments?.target === "string"
     ) {
       targetObjAlias = prim.arguments.target;
+    }
+    if (
+      ((prim.name === "propose_contact" && prim.arguments?.mode === "place") || prim.name === "execute_place_transaction") &&
+      typeof prim.arguments?.target === "string"
+    ) {
+      destObjAlias = prim.arguments.target;
     }
 
     try {
