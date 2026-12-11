@@ -309,6 +309,61 @@ class LiberoUnitTest(unittest.TestCase):
         self.assertTrue(out_path.exists())
         self.assertGreater(out_path.stat().st_size, 500)
 
+    def test_articulated_6dof_manifold_and_3d_moved_verifier(self):
+        from scipy.spatial.transform import Rotation
+
+        class DummyEp:
+            id = 'ep_art'
+            gripper = 1.0
+            directory = Path(tempfile.mkdtemp())
+
+        backend = LiberoBackend(DummyEp(), evaluation=False)
+        cabinet = {'position_xyz': [0.70, -0.25, 0.11], 'bbox_min_xyz': [0.58, -0.34, 0.01], 'bbox_max_xyz': [0.82, -0.15, 0.22]}
+        handle = {'position_xyz': [0.70, -0.138, 0.106], 'bbox_min_xyz': [0.66, -0.153, 0.099], 'bbox_max_xyz': [0.74, -0.123, 0.113]}
+
+        # Auto-infer +Y outward pull normal and valid right-handed SO(3) quaternions across all 4 tilt angles
+        cands = backend._build_articulated_pull_candidates('drawer handle#2', handle, parent_entry=cabinet, distance_m=0.16)
+        self.assertEqual([c['tilt_deg'] for c in cands], [78, 64, 48, 0])
+        self.assertEqual(cands[0]['pull_dir_xyz'], [0.0, 1.0, 0.0])
+        for c in cands:
+            qw = c['quat_wxyz']
+            R = Rotation.from_quat([qw[1], qw[2], qw[3], qw[0]]).as_matrix()
+            self.assertAlmostEqual(float(np.linalg.det(R)), 1.0, places=4)
+
+        # Also test -X facing drawer (arbitrary orientation generality!)
+        cands_x = backend._build_articulated_pull_candidates('drawer handle#0', handle, direction_xy=[-1.0, 0.0], distance_m=0.15)
+        self.assertEqual(cands_x[0]['pull_dir_xyz'], [-1.0, 0.0, 0.0])
+
+        # 3D moved verifier must distinguish pulled middle handle (z=0.106 -> y=+0.02) from unmoved bottom/top handles!
+        backend.baselines['drawer handle#2'] = [0.70, -0.138, 0.106]
+        fresh_after_pull = [
+            {'position_xyz': [0.70, -0.138, 0.036]},  # bottom handle unchanged
+            {'position_xyz': [0.70, -0.138, 0.175]},  # top handle unchanged
+            {'position_xyz': [0.70, +0.022, 0.106]},  # middle handle pulled out 16cm!
+        ]
+        with mock.patch.object(backend, '_segment_instances', return_value=('agentview', None, fresh_after_pull)):
+            v_ok = backend.verify({'all': [{'predicate': 'moved', 'object': 'drawer handle#2', 'min_distance_m': 0.05}]}, {})
+        self.assertEqual(v_ok['status'], 'verified')
+
+    def test_articulated_and_push_skill_validation(self):
+        profile = default_libero_panda_profile()
+        n1, a1 = validate_libero_skill_call(
+            profile,
+            'execute_articulated_transaction',
+            {'arm': 'primary', 'target': 'drawer handle#2', 'parent_object': 'wooden cabinet#0', 'distance_m': 0.16},
+        )
+        self.assertEqual(n1, 'execute_articulated_transaction')
+        self.assertAlmostEqual(a1['distance_m'], 0.16)
+        n2, a2 = validate_libero_skill_call(
+            profile,
+            'execute_push_transaction',
+            {'arm': 'primary', 'target': 'plate#0', 'goal_xyz': [0.55, 0.20, 0.01]},
+        )
+        self.assertEqual(n2, 'execute_push_transaction')
+        self.assertEqual(a2['goal_xyz'], [0.55, 0.20, 0.01])
+        with self.assertRaises(ValueError):
+            validate_libero_skill_call(profile, 'execute_articulated_transaction', {'arm': 'primary', 'target': 'h', 'distance_m': 0.90})
+
 
 if __name__ == '__main__':
     unittest.main()

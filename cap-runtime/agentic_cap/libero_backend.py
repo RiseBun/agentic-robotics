@@ -58,6 +58,28 @@ TRANSACTIONAL_PRIMITIVE_SPECS = {
         ensures=[],
         effects=[],
     ),
+    'execute_articulated_transaction': dict(
+        family='transactional_macro',
+        kind='primitive',
+        description='Embodiment-aware 6-DoF articulated pull/open transaction (S1 samples multi-tilt SO(3) handle grasps using robot URDF + cuRobo feasibility, pulls smoothly along inferred/specified outward axis, releases, and verifies handle displacement).',
+        required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
+        parameters=['arm', 'target'],
+        optional_parameters=['parent_object', 'distance_m', 'direction_xy', 'max_retries'],
+        requires=[],
+        ensures=[],
+        effects=[],
+    ),
+    'execute_push_transaction': dict(
+        family='transactional_macro',
+        kind='primitive',
+        description='Embodiment-aware contact push transaction (closes jaws as pusher, searches feasible direct or 2-leg obstacle-clearing push trajectories via URDF + cuRobo, pushes target toward goal_xyz, retracts, and verifies 3D displacement).',
+        required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
+        parameters=['arm', 'target', 'goal_xyz'],
+        optional_parameters=['clearance_z'],
+        requires=[],
+        ensures=[],
+        effects=[],
+    ),
 }
 
 
@@ -98,6 +120,39 @@ def validate_libero_skill_call(profile, name, arguments):
             if 'relation' in args:
                 if args['relation'] not in {'on', 'inside'}:
                     raise ValueError('relation must be "on" or "inside"')
+        if name == 'execute_articulated_transaction':
+            if 'parent_object' in args:
+                if not isinstance(args['parent_object'], str) or not args['parent_object'].strip():
+                    raise ValueError('parent_object must be a non-empty string')
+                args['parent_object'] = args['parent_object'].strip()
+            if 'distance_m' in args:
+                d = args['distance_m']
+                if not isinstance(d, (int, float)) or isinstance(d, bool) or not 0.04 <= float(d) <= 0.30:
+                    raise ValueError('distance_m must be in [0.04, 0.30]')
+                args['distance_m'] = float(d)
+            if 'direction_xy' in args:
+                dxy = args['direction_xy']
+                if not isinstance(dxy, list) or len(dxy) != 2 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in dxy):
+                    raise ValueError('direction_xy must be [dx, dy]')
+                norm = math.hypot(float(dxy[0]), float(dxy[1]))
+                if norm < 1e-4:
+                    raise ValueError('direction_xy must be non-zero')
+                args['direction_xy'] = [float(dxy[0]) / norm, float(dxy[1]) / norm]
+            if 'max_retries' in args:
+                mr = args['max_retries']
+                if not isinstance(mr, int) or isinstance(mr, bool) or not 1 <= mr <= 4:
+                    raise ValueError('max_retries must be an integer in 1..4')
+        if name == 'execute_push_transaction':
+            gxyz = args['goal_xyz']
+            if not isinstance(gxyz, list) or len(gxyz) != 3 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in gxyz):
+                raise ValueError('goal_xyz must be [x, y, z]')
+            _check_in_workspace([float(v) for v in gxyz], profile or default_libero_panda_profile(), 'push_goal_xyz')
+            args['goal_xyz'] = [float(v) for v in gxyz]
+            if 'clearance_z' in args:
+                cz = args['clearance_z']
+                if not isinstance(cz, (int, float)) or isinstance(cz, bool) or not 0.005 <= float(cz) <= 0.15:
+                    raise ValueError('clearance_z must be in [0.005, 0.15]')
+                args['clearance_z'] = float(cz)
         return name, args
     return validate_primitive_call(profile, name, arguments)
 
@@ -816,17 +871,20 @@ class LiberoBackend:
                 break
         return cam_key, cam, kept
 
-    def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None, corridor_radius=0.095):
+    def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None, corridor_radius=0.095, z_min=-0.025, z_max=0.70):
         from cap_harness.contracts import PlanningScene, PointCloud, Pose
         from cap_harness.providers.curobo.client import CuRoboProvider
         self.episode.checkpoint(segment)
         _, cam = self._get_camera('overview')
         mask_exclude = None
-        if exclude:
+        excludes = [exclude] if isinstance(exclude, str) else list(exclude or [])
+        if excludes:
             with self._obs_lock:
-                entry = self.objects.get(exclude)
-            if entry is not None and entry.get('mask') is not None and entry.get('camera') == 'agentview':
-                mask_exclude = entry['mask']
+                for ex_name in excludes:
+                    entry = self.objects.get(ex_name)
+                    if entry is not None and entry.get('mask') is not None and entry.get('camera') == 'agentview':
+                        m = np.asarray(entry['mask'], dtype=bool)
+                        mask_exclude = m if mask_exclude is None else np.logical_or(mask_exclude, m)
 
         if mask_exclude is not None:
             _, points = _project_cam(cam, ~mask_exclude)
@@ -835,7 +893,7 @@ class LiberoBackend:
 
         # Keep relevant tabletop/workspace region above floor/table-underside
         if len(points):
-            points = points[(points[:, 2] > -0.025) & (points[:, 2] < 0.70)]
+            points = points[(points[:, 2] > float(z_min)) & (points[:, 2] < float(z_max))]
 
         if contact_corridor is not None and len(points):
             a_pt = np.asarray(contact_corridor[0], dtype=np.float64)
@@ -848,12 +906,14 @@ class LiberoBackend:
                 dist_xy = np.linalg.norm(points[:, :2] - closest, axis=1)
             else:
                 dist_xy = np.linalg.norm(points[:, :2] - a_pt[:2], axis=1)
-            z_lo = max(-0.02, float(min(a_pt[2], b_pt[2])) - 0.04)
-            z_hi = float(max(a_pt[2], b_pt[2])) + 0.16
+            z_lo = max(-0.025, float(min(a_pt[2], b_pt[2])) - 0.06)
+            z_hi = float(max(a_pt[2], b_pt[2])) + 0.20
             in_corridor = (dist_xy < float(corridor_radius)) & (points[:, 2] > z_lo) & (points[:, 2] < z_hi)
             points = points[~in_corridor]
 
-        if len(points) > 12000:
+        if len(points) == 0:
+            points = np.array([[2.0, 2.0, 2.0]], dtype=np.float64)
+        elif len(points) > 12000:
             points = points[::max(1, len(points) // 12000)]
 
         voxel_size = 0.015
@@ -1098,14 +1158,14 @@ class LiberoBackend:
                 if not insts:
                     results.append(dict(condition=cond, status='unknown', reason='fresh_segmentation_unavailable'))
                     continue
-                b_xy = np.asarray(base[:2], dtype=np.float64)
-                min_dist_to_base = min(float(np.linalg.norm(np.asarray(i['position_xyz'][:2]) - b_xy)) for i in insts)
+                b_xyz = np.asarray(base, dtype=np.float64)
+                min_dist_to_base = min(float(np.linalg.norm(np.asarray(i['position_xyz'], dtype=np.float64) - b_xyz)) for i in insts)
                 if min_dist_to_base >= min_d:
                     results.append(dict(condition=cond, status='verified', reason='public_rgbd_object_moved',
-                                        displacement_xy_m=round(min_dist_to_base, 4), threshold_m=min_d))
+                                        displacement_3d_m=round(min_dist_to_base, 4), threshold_m=min_d))
                 else:
                     results.append(dict(condition=cond, status='failed', reason='object_displacement_below_threshold',
-                                        displacement_xy_m=round(min_dist_to_base, 4), threshold_m=min_d))
+                                        displacement_3d_m=round(min_dist_to_base, 4), threshold_m=min_d))
 
         status = (
             'failed' if any(r['status'] == 'failed' for r in results)
@@ -1311,6 +1371,75 @@ class LiberoBackend:
                 support_center_xyz=[round(float(v), 4) for v in center],
                 score=0.88,
                 provider='measured_support_surface:default_yaw_fallback',
+            ))
+        return candidates
+
+    def _build_articulated_pull_candidates(self, target, entry, parent_entry=None, distance_m=0.16, direction_xy=None):
+        """Build a coordinate-free 6-DoF multi-tilt SO(3) handle-pull manifold for embodiment-aware cuRobo search."""
+        lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
+        hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
+        center = (lo + hi) / 2.0
+
+        # Infer outward pull normal from parent cabinet/appliance body -> handle if not explicitly given
+        if direction_xy is not None:
+            u2 = np.asarray(direction_xy, dtype=np.float64)
+            u2 = u2 / max(1e-6, float(np.linalg.norm(u2)))
+        elif parent_entry is not None:
+            p_lo = np.asarray(parent_entry['bbox_min_xyz'], dtype=np.float64)
+            p_hi = np.asarray(parent_entry['bbox_max_xyz'], dtype=np.float64)
+            p_c = (p_lo + p_hi) / 2.0
+            raw = center[:2] - p_c[:2]
+            if float(np.linalg.norm(raw)) < 0.015:
+                raw = np.array([-1.0, 0.0], dtype=np.float64)
+            # Snap to dominant cardinal outward face normal of the cabinet/drawer
+            if abs(raw[0]) >= abs(raw[1]):
+                u2 = np.array([math.copysign(1.0, raw[0]), 0.0], dtype=np.float64)
+            else:
+                u2 = np.array([0.0, math.copysign(1.0, raw[1])], dtype=np.float64)
+        else:
+            # Default: pull horizontally toward robot base (-X)
+            u2 = np.array([-1.0, 0.0], dtype=np.float64)
+
+        pull_dir = np.array([u2[0], u2[1], 0.0], dtype=np.float64)
+        # Horizontal axis parallel to handle bar: x_axis = [0,0,1] x (-pull_dir)
+        x_axis = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), -pull_dir)
+        x_axis = x_axis / max(1e-6, float(np.linalg.norm(x_axis)))
+
+        candidates = []
+        for idx, tilt_deg in enumerate((78.0, 64.0, 48.0, 0.0)):
+            rad = math.radians(tilt_deg)
+            # Tool +Z points into the handle (-pull_dir) tilted downward from horizontal
+            z_axis = -math.sin(rad) * pull_dir + math.cos(rad) * np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            z_axis = z_axis / max(1e-6, float(np.linalg.norm(z_axis)))
+            # Tool +Y (jaw opening axis) = z_axis x x_axis -> vertical pinch at 78 deg, perpendicular hook at 0 deg!
+            y_axis = np.cross(z_axis, x_axis)
+            y_axis = y_axis / max(1e-6, float(np.linalg.norm(y_axis)))
+            R = np.column_stack([x_axis, y_axis, z_axis])
+            qw = Rotation.from_matrix(R).as_quat()[[3, 0, 1, 2]].tolist()
+
+            grasp_pt = center - pull_dir * 0.002
+            if tilt_deg >= 30.0:
+                app_pt = grasp_pt - z_axis * 0.105
+            else:
+                # Top-down hook approaches well above cabinet roof if known
+                roof_z = float(parent_entry['bbox_max_xyz'][2]) if parent_entry is not None else float(hi[2])
+                app_pt = np.array([grasp_pt[0], grasp_pt[1], min(0.56, max(roof_z + 0.12, grasp_pt[2] + 0.14))], dtype=np.float64)
+            pull_mid = grasp_pt + pull_dir * (float(distance_m) * 0.5)
+            pull_end = grasp_pt + pull_dir * float(distance_m)
+            retract_pt = pull_end + np.array([0.0, 0.0, 0.10], dtype=np.float64) if tilt_deg < 30.0 else (pull_end - z_axis * 0.08)
+
+            candidates.append(dict(
+                candidate_key=f'{target}:pull_tilt_{int(tilt_deg)}',
+                tilt_deg=int(tilt_deg),
+                pull_dir_xyz=[round(float(v), 4) for v in pull_dir],
+                approach_xyz=[round(float(v), 4) for v in app_pt],
+                contact_xyz=[round(float(v), 4) for v in grasp_pt],
+                pull_mid_xyz=[round(float(v), 4) for v in pull_mid],
+                pull_end_xyz=[round(float(v), 4) for v in pull_end],
+                retract_xyz=[round(float(v), 4) for v in retract_pt],
+                quat_wxyz=[round(float(v), 5) for v in qw],
+                score=round(0.94 - idx * 0.04, 2),
+                provider=f'embodiment_6dof_manifold:tilt_{int(tilt_deg)}deg',
             ))
         return candidates
 
@@ -1787,6 +1916,221 @@ class LiberoBackend:
                 verification=ver,
             ))
 
+        def prim_execute_articulated_transaction(arm, target, parent_object=None, distance_m=None, direction_xy=None, max_retries=None):
+            """Embodiment-aware 6-DoF articulated pull transaction (URDF + cuRobo multi-tilt search + 3D moved verification)."""
+            a = _guard('execute_articulated_transaction', {k: v for k, v in dict(
+                arm=arm, target=target, parent_object=parent_object, distance_m=distance_m,
+                direction_xy=direction_xy, max_retries=max_retries
+            ).items() if v is not None})
+            target_name = a['target']
+            parent_name = a.get('parent_object')
+            dist_m = float(a.get('distance_m', 0.16))
+            max_tries = int(a.get('max_retries', 3))
+
+            entry = b._resolve_object_entry(target_name)
+            if entry is None:
+                return _finish('execute_articulated_transaction', dict(
+                    status='unknown', arm=a['arm'], target=target_name, reason='handle_not_localized', attempts=[],
+                ))
+            parent_entry = b._resolve_object_entry(parent_name) if parent_name else None
+            if parent_entry is None and not a.get('direction_xy'):
+                # Try to find a nearby large container/cabinet already localized in b.objects
+                with b._obs_lock:
+                    hc = np.asarray(entry['position_xyz'], dtype=np.float64)
+                    best_p, best_d = None, 0.35
+                    for k, v in b.objects.items():
+                        if _base_query(k) == _base_query(target_name):
+                            continue
+                        ext = v.get('extent_xyz') or [0, 0, 0]
+                        if max(ext) < 0.15:
+                            continue
+                        d = float(np.linalg.norm(np.asarray(v['position_xyz'][:2]) - hc[:2]))
+                        if d < best_d:
+                            best_d = d
+                            best_p = (k, v)
+                    if best_p is not None:
+                        parent_name, parent_entry = best_p
+
+            cands = b._build_articulated_pull_candidates(
+                target_name, entry, parent_entry=parent_entry, distance_m=dist_m, direction_xy=a.get('direction_xy')
+            )
+            filtered = [c for c in cands if c.get('candidate_key') not in b.failed_grasp_keys] or list(cands)
+            contact_excludes = [x for x in (target_name, parent_name) if x]
+
+            attempts = []
+            last_ver = None
+            for cand in filtered[:max_tries]:
+                ckey = cand['candidate_key']
+                app = np.asarray(cand['approach_xyz'], dtype=np.float64)
+                con = np.asarray(cand['contact_xyz'], dtype=np.float64)
+                mid = np.asarray(cand['pull_mid_xyz'], dtype=np.float64)
+                end = np.asarray(cand['pull_end_xyz'], dtype=np.float64)
+                ret = np.asarray(cand['retract_xyz'], dtype=np.float64)
+                q = np.asarray(cand['quat_wxyz'], dtype=np.float64)
+                att = dict(candidate_key=ckey, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'])
+                try:
+                    snap_pre = e.observe()
+                    if snap_pre.get('last_gripper_command') != 'open' or (snap_pre.get('gripper_normalized') or 0.0) < 0.70:
+                        b._drive_gripper(segment, 1.0)
+                    # 1. Full-collision pre-approach (proves URDF clears cabinet/surroundings at this tilt!)
+                    traj_app = b._plan_pose(segment, app, q, exclude=None, contact_corridor=None)
+                    b._move_trajectory(segment, traj_app)
+                    # 2. Target-excluded contact engagement onto handle bar
+                    traj_in = b._plan_pose(segment, con, q, exclude=contact_excludes, contact_corridor=(app, con), corridor_radius=0.14)
+                    b._move_trajectory(segment, traj_in)
+                    # 3. Clamp handle bar
+                    snap_grip = b._drive_gripper(segment, 0.0)
+                    att['handle_grip_normalized'] = round(float(snap_grip.get('gripper_normalized') or 0.0), 4)
+                    # 4. Two-step smooth articulated pull along outward normal
+                    traj_p1 = b._plan_pose(segment, mid, q, exclude=contact_excludes, contact_corridor=(con, mid), corridor_radius=0.14)
+                    b._move_trajectory(segment, traj_p1)
+                    traj_p2 = b._plan_pose(segment, end, q, exclude=contact_excludes, contact_corridor=(mid, end), corridor_radius=0.14)
+                    b._move_trajectory(segment, traj_p2)
+                    # 5. Release handle and retract cleanly
+                    b._drive_gripper(segment, 1.0)
+                    try:
+                        traj_ret = b._plan_pose(segment, ret, q, exclude=contact_excludes, contact_corridor=(end, ret), corridor_radius=0.14)
+                        b._move_trajectory(segment, traj_ret)
+                    except Exception:
+                        pass
+                    # 6. Mandatory 3-valued public displacement check (3D moved >= 0.05m)
+                    snap_post = e.observe()
+                    ver = b.verify({'all': [{'predicate': 'moved', 'object': target_name, 'min_distance_m': 0.05}]}, snap_post)
+                    last_ver = ver
+                    att['verification_status'] = ver.get('status')
+                    att['verification_reason'] = (ver.get('conditions') or [{}])[0].get('reason')
+                    attempts.append(att)
+                    if ver.get('status') == 'verified':
+                        return _finish('execute_articulated_transaction', dict(
+                            status='verified', arm=a['arm'], target=target_name, parent_object=parent_name,
+                            selected_candidate=ckey, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'],
+                            attempts=attempts, verification=ver, tcp_xyz=snap_post.get('tcp_xyz'),
+                        ))
+                    b.failed_grasp_keys.add(ckey)
+                except Halt:
+                    raise
+                except Exception as exc:
+                    att['error'] = str(exc)
+                    attempts.append(att)
+                    b.failed_grasp_keys.add(ckey)
+                    try:
+                        b._drive_gripper(segment, 1.0)
+                    except Exception:
+                        pass
+
+            final_st = 'unknown' if (last_ver and last_ver.get('status') == 'unknown') else 'failed'
+            return _finish('execute_articulated_transaction', dict(
+                status=final_st, arm=a['arm'], target=target_name, parent_object=parent_name,
+                reason='all_articulated_6dof_candidates_failed',
+                feasibility_feedback=attempts, verification=last_ver,
+            ))
+
+        def prim_execute_push_transaction(arm, target, goal_xyz, clearance_z=None):
+            """Embodiment-aware contact push transaction with automatic direct vs 2-leg obstacle-clearing decomposition."""
+            a = _guard('execute_push_transaction', {k: v for k, v in dict(
+                arm=arm, target=target, goal_xyz=goal_xyz, clearance_z=clearance_z
+            ).items() if v is not None})
+            target_name = a['target']
+            goal = np.asarray(a['goal_xyz'], dtype=np.float64)
+            entry = b._resolve_object_entry(target_name)
+            if entry is None:
+                return _finish('execute_push_transaction', dict(
+                    status='unknown', arm=a['arm'], target=target_name, reason='target_not_localized',
+                ))
+
+            lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
+            hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
+            center = (lo + hi) / 2.0
+            rad = float(max(hi[0] - lo[0], hi[1] - lo[1]) / 2.0)
+            push_z = float(a.get('clearance_z', max(0.015, hi[2] + 0.005)))
+            q_push = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float64)
+
+            def _run_push_leg(cur_xy, dst_xy, leg_tag):
+                vec = dst_xy - cur_xy
+                d_leg = float(np.linalg.norm(vec))
+                if d_leg < 0.025:
+                    return True, None
+                u = vec / d_leg
+                s_pt = np.array([cur_xy[0] - u[0] * (rad + 0.025), cur_xy[1] - u[1] * (rad + 0.025), push_z], dtype=np.float64)
+                e_pt = np.array([dst_xy[0] - u[0] * (rad + 0.005), dst_xy[1] - u[1] * (rad + 0.005), push_z], dtype=np.float64)
+                a_pt = np.array([s_pt[0], s_pt[1], min(0.52, max(0.24, push_z + 0.22))], dtype=np.float64)
+                up_pt = np.array([e_pt[0], e_pt[1], min(0.52, max(0.18, push_z + 0.14))], dtype=np.float64)
+                _check_in_workspace(s_pt.tolist(), e.profile, f'{leg_tag}_start')
+                _check_in_workspace(e_pt.tolist(), e.profile, f'{leg_tag}_end')
+                # Close jaws to form rigid narrow pusher
+                snap_g = e.observe()
+                if snap_g.get('last_gripper_command') != 'closed' or (snap_g.get('gripper_normalized') or 1.0) > 0.20:
+                    b._drive_gripper(segment, 0.0)
+                # Plan using tabletop obstacle layer (z in 0.025..0.34m) so table plane & robot upper arm never block low pushing
+                traj_a = b._plan_pose(segment, a_pt, q_push, exclude=target_name, z_min=0.025, z_max=0.34)
+                b._move_trajectory(segment, traj_a)
+                traj_d = b._plan_pose(segment, s_pt, q_push, exclude=target_name, contact_corridor=(a_pt, s_pt), corridor_radius=0.14, z_min=0.025, z_max=0.34)
+                b._move_trajectory(segment, traj_d)
+                # Split long pushes (>0.14m) into smooth intermediate waypoints
+                n_seg = max(1, int(math.ceil(d_leg / 0.14)))
+                prev = s_pt
+                for k in range(1, n_seg + 1):
+                    nxt = s_pt + (e_pt - s_pt) * (k / n_seg)
+                    traj_p = b._plan_pose(segment, nxt, q_push, exclude=target_name, contact_corridor=(prev, nxt), corridor_radius=0.14, z_min=0.025, z_max=0.34)
+                    b._move_trajectory(segment, traj_p)
+                    prev = nxt
+                try:
+                    traj_u = b._plan_pose(segment, up_pt, q_push, exclude=target_name, contact_corridor=(e_pt, up_pt), corridor_radius=0.14, z_min=0.025, z_max=0.34)
+                    b._move_trajectory(segment, traj_u)
+                except Exception:
+                    pass
+                return True, None
+
+            # Try direct push first; if start pose is blocked by nearby obstacle (e.g. cabinet), fall back to 2-leg Y->X or X->Y
+            strategies = [
+                ('direct', [goal[:2]]),
+                ('y_then_x', [np.array([center[0], goal[1]], dtype=np.float64), goal[:2]]),
+                ('x_then_y', [np.array([goal[0], center[1]], dtype=np.float64), goal[:2]]),
+            ]
+            used_strategy = None
+            strat_errors = []
+            for s_name, waypoints in strategies:
+                try:
+                    cur_xy = center[:2].copy()
+                    for wi, wp_xy in enumerate(waypoints):
+                        _run_push_leg(cur_xy, wp_xy, f'{s_name}_leg{wi}')
+                        # Refresh target 3D center between legs via public SAM3
+                        if wi < len(waypoints) - 1:
+                            _, _, fresh = b._segment_instances(_base_query(target_name), 'overview')
+                            if fresh:
+                                cur_xy = np.asarray(min(fresh, key=lambda x: float(np.linalg.norm(np.asarray(x['position_xyz'][:2]) - wp_xy)))['position_xyz'][:2], dtype=np.float64)
+                            else:
+                                cur_xy = wp_xy
+                    used_strategy = s_name
+                    break
+                except Halt:
+                    raise
+                except Exception as exc:
+                    strat_errors.append(f'{s_name}: {exc}')
+
+            if used_strategy is None:
+                return _finish('execute_push_transaction', dict(
+                    status='failed', arm=a['arm'], target=target_name, goal_xyz=a['goal_xyz'],
+                    reason='all_push_strategies_unfeasible', feasibility_feedback=strat_errors,
+                ))
+
+            # Mandatory 3-valued public verification + updated object pose relative to goal_xyz
+            snap_post = e.observe()
+            ver = b.verify({'all': [{'predicate': 'moved', 'object': target_name, 'min_distance_m': 0.04}]}, snap_post)
+            new_xyz = None
+            dist_to_goal = None
+            _, _, fresh_end = b._segment_instances(_base_query(target_name), 'overview')
+            if fresh_end:
+                best_end = min(fresh_end, key=lambda x: float(np.linalg.norm(np.asarray(x['position_xyz'][:2]) - goal[:2])))
+                new_xyz = [round(float(v), 4) for v in best_end['position_xyz']]
+                dist_to_goal = round(float(np.linalg.norm(np.asarray(best_end['position_xyz'][:2]) - goal[:2])), 4)
+            return _finish('execute_push_transaction', dict(
+                status=ver.get('status', 'unknown'), arm=a['arm'], target=target_name,
+                strategy=used_strategy, goal_xyz=a['goal_xyz'],
+                new_object_xyz=new_xyz, remaining_xy_distance_to_goal_m=dist_to_goal,
+                verification=ver,
+            ))
+
         return dict(
             localize_3d=prim_localize_3d,
             propose_contact=prim_propose_contact,
@@ -1799,6 +2143,8 @@ class LiberoBackend:
             verify_state=prim_verify_state,
             execute_grasp_transaction=prim_execute_grasp_transaction,
             execute_place_transaction=prim_execute_place_transaction,
+            execute_articulated_transaction=prim_execute_articulated_transaction,
+            execute_push_transaction=prim_execute_push_transaction,
         )
 
     def close(self):

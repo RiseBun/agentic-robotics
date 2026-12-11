@@ -54,22 +54,25 @@ Registered Primitives:
 2. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
    - Moves the wrist camera directly over target_xyz and returns a close-up wrist RGB image! Use this whenever a zoomed overview crop is still ambiguous (e.g. similar bottles/cans/packages where you need to read fine details or labels).
 
-[Contracted Self-Healing Transactional Primitives — PREFERRED for pick-and-place!]
+[Contracted Embodiment-Aware S1 Transactional Primitives — PREFERRED!]
 3. execute_grasp_transaction: {"arm": "primary", "target": string, "max_retries"?: 1..4}
-   - Executes a complete, self-healing S1 closed-loop grasp (open -> full-collision approach -> narrow-corridor descend -> close -> lift -> mandatory 3-valued holding verification).
-   - Automatically tries up to max_retries (default 3) collision-free rim/centroid/6-DoF grasp candidates, prunes failed candidates via a feasibility tabu cache, and tracks the exact grasp offset & orientation for center-aligned placement!
+   - S1 closed-loop grasp using robot URDF + cuRobo 6-DoF candidate search (open -> full-collision approach -> narrow-corridor descend -> close -> lift -> mandatory 3-valued holding verification + Tabu retry).
 4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20, "relation"?: "on"|"inside"}
-   - Executes a complete, center-aligned S1 placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on/inside + empty_gripper verification with automatic active occlusion retract retry if unknown).
-   - Use relation="inside" when placing into a container (e.g. basket, drawer, box), and relation="on" (default) when placing onto a support surface (e.g. plate, table, stove).
+   - S1 closed-loop center-aligned placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on/inside + empty_gripper verification with active occlusion/multi-view wrist retry).
+   - Use relation="inside" for containers (basket, open drawer, box) and relation="on" (default) for surfaces (plate, stove, cabinet top, rack, bowl).
+5. execute_articulated_transaction: {"arm": "primary", "target": string, "parent_object"?: string, "distance_m"?: 0.04..0.30, "direction_xy"?: [dx,dy], "max_retries"?: 1..4}
+   - S1 embodiment-aware 6-DoF articulated pull/open! S2 only names the handle target (e.g. "drawer handle#2") and parent container (e.g. "wooden cabinet#0"); S1 automatically infers the outward pull normal and searches a multi-tilt SO(3) manifold (78 deg -> 64 deg -> 48 deg -> 0 deg) via robot URDF + cuRobo to pull smoothly without colliding with the cabinet, then verifies 3D handle displacement!
+6. execute_push_transaction: {"arm": "primary", "target": string, "goal_xyz": [x,y,z], "clearance_z"?: 0.005..0.15}
+   - S1 embodiment-aware contact push! Automatically closes jaws as a pusher, searches feasible direct or 2-leg obstacle-clearing trajectories via robot URDF + cuRobo, pushes target toward goal_xyz, retracts, and verifies 3D displacement.
 
-[Atomic Universal Primitives — for custom recovery, pushing, pressing, or non-pick-place skills]
-5. propose_contact: {"target": string, "mode": "grasp"|"place"|"push"|"press", "max_candidates"?: 1..8}
-6. move_free: {"arm": "primary", "target_xyz": [x,y,z], "target_wxyz": [w,x,y,z], "exclude_object"?: string}
-7. move_compliant: {"arm": "primary", "delta_xyz": [dx,dy,dz], "frame": "world"|"tool"}
-8. rotate_tool: {"arm": "primary", "axis": "x"|"y"|"z", "angle_rad": number, "frame"?: "tool"|"world"}
-9. control_ee: {"arm": "primary", "command": "open"|"close"}
-10. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
-11. verify_state: {"predicates": [{"predicate": "holding"|"on"|"inside"|"empty_gripper"|"moved", ...}]}
+[Atomic Universal Primitives — for custom recovery, pressing switches/knobs, or fine adjustments]
+7. propose_contact: {"target": string, "mode": "grasp"|"place"|"push"|"press", "max_candidates"?: 1..8}
+8. move_free: {"arm": "primary", "target_xyz": [x,y,z], "target_wxyz": [w,x,y,z], "exclude_object"?: string}
+9. move_compliant: {"arm": "primary", "delta_xyz": [dx,dy,dz], "frame": "world"|"tool"}
+10. rotate_tool: {"arm": "primary", "axis": "x"|"y"|"z", "angle_rad": number, "frame"?: "tool"|"world"}
+11. control_ee: {"arm": "primary", "command": "open"|"close"}
+12. retract_safe: {"arm": "primary", "distance_m"?: 0.02..0.20, "mode"?: "vertical_clearance"}
+13. verify_state: {"predicates": [{"predicate": "holding"|"on"|"inside"|"empty_gripper"|"moved", ...}]}
 
 Recommended Workflow (fast, 4-7 decisions total!):
 1. Localize the target object AND the destination using SIMPLE VISUAL queries (color + shape/category, e.g. "black bowl", "plate", "basket", "bottle", "can", "box", "wooden cabinet", "stove" — avoid rare brand/jargon words!).
@@ -81,9 +84,11 @@ Recommended Workflow (fast, 4-7 decisions total!):
      * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface; also check z_range is elevated above tabletop!).
      * "between X and Y" -> localize both X and Y and pick the instance listed in between_relations!
      * "next to X" -> pick the instance with "next_to X" (smallest xy_distance_m to X).
-3. Call execute_grasp_transaction(arm="primary", target="<exact_id>") — this handles approach, narrow-corridor descent, closing, lifting, local retry, and 3-valued holding verification in ONE step!
-4. Once execute_grasp_transaction returns status="verified", call execute_place_transaction(arm="primary", target="<dest_id>", held_object="<exact_id>", relation="inside" or "on").
-5. Once execute_place_transaction returns status="verified", call finish immediately! If it returns "failed" or "unknown", diagnose from the verification message and recover (e.g., re-localize and retry).
+3. For pick-and-place: call execute_grasp_transaction(arm="primary", target="<exact_id>"), then execute_place_transaction(arm="primary", target="<dest_id>", held_object="<exact_id>", relation="inside" or "on").
+   - For opening a drawer layer (e.g. "open the middle/top layer of the drawer"): localize BOTH "wooden cabinet" AND "drawer handle", select the handle matching the requested layer by its 3D z coordinate (top = highest z, middle = middle z, bottom = lowest z), and call execute_articulated_transaction(arm="primary", target="<handle_id>", parent_object="wooden cabinet#0", distance_m=0.16)!
+   - For composite "open drawer and put X inside": first open the drawer with execute_articulated_transaction, THEN re-localize the open drawer/object, grasp X with execute_grasp_transaction, and place X inside the opened drawer!
+   - For pushing an object toward a target region (e.g. "push the plate to the front of the stove"): localize both objects and call execute_push_transaction(arm="primary", target="<obj_id>", goal_xyz=[gx, gy, gz])!
+4. Once the final transaction returns status="verified", call finish immediately! If it returns "failed" or "unknown", read the feasibility_feedback / verification message and adapt your strategy.
 
 Reply with EXACTLY ONE JSON object (no markdown fences, no extra prose). Put "reasoning" FIRST so you explicitly verify the exact spatial_relations match before naming target:
 - To run a primitive:
@@ -217,12 +222,12 @@ async function callVllm(vllmUrl, model, messages, temperature = 0.0) {
 }
 
 function defaultGoalForTask(suite, taskId, language) {
-  // General structural goal extraction for open-vocabulary pick-and-place tasks (zero suite hardcoding)
+  // General structural goal extraction across open-vocabulary manipulation suites (pick-place, articulated open, push)
   const lang = String(language || "").trim().toLowerCase();
-  const inMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+(?:in|into|inside)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
+  const inMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+(?:in|into|inside)(?:\s+(?:the\s+)?([a-z][a-z\s]{1,32}?))?\s*\.?$/i);
   if (inMatch) {
-    const container = inMatch[1].trim();
-    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
+    const container = (inMatch[1] || "drawer").trim();
+    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|into|inside|next|between)\b/i);
     const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
     return {
       all: [
@@ -231,16 +236,31 @@ function defaultGoalForTask(suite, taskId, language) {
       ],
     };
   }
-  const onMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+on(?:to)?\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
+  const onMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+on(?:to)?\s+(?:the\s+(?:top\s+of\s+the\s+)?)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
   if (onMatch) {
-    const support = onMatch[1].trim();
-    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
+    let support = onMatch[1].trim();
+    if (support === "drawer") support = "wooden cabinet";
+    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
     const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
     return {
       all: [
         { predicate: "on", object: obj, support },
         { predicate: "empty_gripper" },
       ],
+    };
+  }
+  if (/\bopen\b/.test(lang) && /\bdrawer\b/.test(lang)) {
+    return {
+      all: [
+        { predicate: "moved", object: "drawer handle", min_distance_m: 0.05 },
+        { predicate: "empty_gripper" },
+      ],
+    };
+  }
+  const pushMatch = lang.match(/\bpush\s+(?:the\s+)?([a-z][a-z\s]{1,24}?)\s+(?:to|into|onto|toward)\b/i);
+  if (pushMatch) {
+    return {
+      all: [{ predicate: "moved", object: pushMatch[1].trim(), min_distance_m: 0.05 }],
     };
   }
   return { all: [{ predicate: "empty_gripper" }] };
@@ -298,6 +318,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
   let lastHadRepeatQuery = false;
   let targetObjAlias = null; // e.g. "black bowl#1" or "red bottle#0" once the agent chooses an instance
   let destObjAlias = null;   // e.g. "plate#0" or "basket#0" once the agent places onto/into it
+  let movedObjAlias = null;  // e.g. "drawer handle#2" or "plate#0" for articulated/push tasks
 
   // Compact sliding history of text turns (images only attached on latest user message to save tokens!)
   const history = [];
@@ -418,6 +439,9 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
         if (c.predicate === "inside") {
           return { ...c, object: targetObjAlias || c.object, container: destObjAlias || c.container };
         }
+        if (c.predicate === "moved") {
+          return { ...c, object: movedObjAlias || targetObjAlias || c.object };
+        }
         return c;
       });
       let verRes;
@@ -500,6 +524,12 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     ) {
       destObjAlias = prim.arguments.target;
     }
+    if (
+      ["execute_articulated_transaction", "execute_push_transaction"].includes(prim.name) &&
+      typeof prim.arguments?.target === "string"
+    ) {
+      movedObjAlias = prim.arguments.target;
+    }
 
     try {
       const planId = `p-${step}-${crypto.randomUUID().slice(0, 6)}`;
@@ -519,7 +549,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       });
       const { seg } = await waitSegmentDone(baseUrl, token, epId, sResp.segment_id);
       const pres = seg?.primitive_result || { status: seg?.execution === "completed" ? "verified" : "failed", error: seg?.error };
-      if (["verify_state", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
+      if (["verify_state", "execute_grasp_transaction", "execute_place_transaction", "execute_articulated_transaction", "execute_push_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
         verifyStateFails += 1;
       }
       if (prim.name === "localize_3d") {
@@ -531,7 +561,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
         if (pres.crop_image_ref) lastCropRef = pres.crop_image_ref;
       } else if (prim.name === "look_at") {
         if (pres.wrist_image_ref) lastWristRef = pres.wrist_image_ref;
-      } else if (["move_free", "move_compliant", "retract_safe", "control_ee", "execute_grasp_transaction", "execute_place_transaction"].includes(prim.name)) {
+      } else if (["move_free", "move_compliant", "retract_safe", "control_ee", "execute_grasp_transaction", "execute_place_transaction", "execute_articulated_transaction", "execute_push_transaction"].includes(prim.name)) {
         lastSomRef = null; // clear stale SoM/crops after physical motion
         lastCropRef = null;
         lastWristRef = null;
