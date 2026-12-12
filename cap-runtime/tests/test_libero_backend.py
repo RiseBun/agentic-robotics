@@ -323,7 +323,7 @@ class LiberoUnitTest(unittest.TestCase):
 
         # Auto-infer +Y outward pull normal and valid right-handed SO(3) quaternions across all 4 tilt angles
         cands = backend._build_articulated_pull_candidates('drawer handle#2', handle, parent_entry=cabinet, distance_m=0.16)
-        self.assertEqual([c['tilt_deg'] for c in cands], [78, 64, 48, 0])
+        self.assertEqual([c['tilt_deg'] for c in cands], [48, 35, 0, 64])
         self.assertEqual(cands[0]['pull_dir_xyz'], [0.0, 1.0, 0.0])
         for c in cands:
             qw = c['quat_wxyz']
@@ -380,6 +380,75 @@ class LiberoUnitTest(unittest.TestCase):
         }
         cands = backend._build_grasp_candidates('black bowl#1', bowl, max_candidates=4)
         self.assertEqual(cands[0]['candidate_key'], 'black bowl#1:rim_minus_y')
+
+    def test_same_class_vertical_layers_and_horizontal_lr_ordering(self):
+        # 3 vertically stacked drawer handles -> BOTTOM / MIDDLE / TOP
+        handles = {
+            'drawer handle#0': {'bbox_min_xyz': [0.66, -0.15, 0.165], 'bbox_max_xyz': [0.74, -0.13, 0.185], 'uv_center': [320, 220]},
+            'drawer handle#1': {'bbox_min_xyz': [0.66, -0.15, 0.030], 'bbox_max_xyz': [0.74, -0.13, 0.050], 'uv_center': [320, 310]},
+            'drawer handle#2': {'bbox_min_xyz': [0.66, -0.15, 0.095], 'bbox_max_xyz': [0.74, -0.13, 0.115], 'uv_center': [320, 265]},
+        }
+        g_h = compute_spatial_relations(handles)
+        self.assertEqual(g_h['per_object']['drawer handle#1']['vertical_layer'], 'bottom')
+        self.assertEqual(g_h['per_object']['drawer handle#2']['vertical_layer'], 'middle')
+        self.assertEqual(g_h['per_object']['drawer handle#0']['vertical_layer'], 'top')
+        self.assertTrue(any('drawer handle#2 is MIDDLE' in s for s in g_h['same_class_ordering']))
+
+        # 2 horizontally separated plates -> LEFT / RIGHT via camera uv_center[0]
+        plates = {
+            'plate#0': {'bbox_min_xyz': [0.60, -0.22, 0.0], 'bbox_max_xyz': [0.72, -0.10, 0.01], 'uv_center': [430.0, 240.0]},
+            'plate#1': {'bbox_min_xyz': [0.60, +0.10, 0.0], 'bbox_max_xyz': [0.72, +0.22, 0.01], 'uv_center': [210.0, 240.0]},
+        }
+        g_p = compute_spatial_relations(plates)
+        self.assertEqual(g_p['per_object']['plate#1']['horizontal_order'], 'left')
+        self.assertEqual(g_p['per_object']['plate#0']['horizontal_order'], 'right')
+        self.assertTrue(any('plate#1 is LEFT' in s and 'plate#0 is RIGHT' in s for s in g_p['same_class_ordering']))
+
+    def test_multi_object_place_deconfliction_and_articulated_close(self):
+        class DummyEp:
+            id = 'ep_multi'
+            gripper = 1.0
+            directory = Path(tempfile.mkdtemp())
+
+        backend = LiberoBackend(DummyEp(), evaluation=False)
+        basket = {
+            'position_xyz': [0.68, 0.18, 0.05],
+            'bbox_min_xyz': [0.58, 0.08, 0.0],
+            'bbox_max_xyz': [0.78, 0.28, 0.10],
+            'extent_xyz': [0.20, 0.20, 0.10],
+        }
+        # First placement goes to center (0.68, 0.18)
+        c1 = backend._build_place_candidates('basket#0', basket)
+        self.assertEqual(c1[0]['applied_deconflict_shift_xy'], [0.0, 0.0])
+        # After recording first placement at center, second placement on SAME basket auto-shifts >= 2.4cm away!
+        backend.container_placements['basket'] = [[0.68, 0.18]]
+        c2 = backend._build_place_candidates('basket#0', basket)
+        shift_norm = float(np.linalg.norm(np.array(c2[0]['applied_deconflict_shift_xy'])))
+        self.assertGreaterEqual(shift_norm, 0.024)
+        # A distant same-class instance (e.g. right plate 60cm from left plate) must get ZERO shift!
+        backend.container_placements['plate'] = [[0.50, -0.32]]
+        right_plate = {'position_xyz': [0.52, +0.31, 0.01], 'bbox_min_xyz': [0.44, +0.23, 0.0], 'bbox_max_xyz': [0.60, +0.39, 0.02], 'extent_xyz': [0.16, 0.16, 0.02]}
+        c_rp = backend._build_place_candidates('plate#1', right_plate)
+        self.assertEqual(c_rp[0]['applied_deconflict_shift_xy'], [0.0, 0.0])
+        # Rectangular solid box (7.8cm x 4.0cm x 1.6cm) must pick narrow-axis centroid grasp, NOT rim grasp!
+        box = {'position_xyz': [0.61, -0.18, 0.028], 'bbox_min_xyz': [0.572, -0.20, 0.020], 'bbox_max_xyz': [0.650, -0.16, 0.036], 'extent_xyz': [0.078, 0.040, 0.016]}
+        box_cands = backend._build_grasp_candidates('cream cheese box#0', box)
+        self.assertEqual(box_cands[0]['candidate_key'], 'cream cheese box#0:centroid_y')
+        # Explicit offset_xy validation and override
+        profile = default_libero_panda_profile()
+        n, a = validate_libero_skill_call(profile, 'execute_place_transaction', {'arm': 'primary', 'target': 'plate#0', 'offset_xy': [0.0, -0.10]})
+        self.assertEqual(a['offset_xy'], [0.0, -0.10])
+        c3 = backend._build_place_candidates('basket#0', basket, offset_xy=[0.0, -0.08])
+        self.assertAlmostEqual(c3[0]['support_center_xyz'][1], 0.10, places=3)
+
+        # Articulated close action validation & inward push direction reversal
+        na, aa = validate_libero_skill_call(profile, 'execute_articulated_transaction', {'arm': 'primary', 'target': 'drawer handle#1', 'action': 'close'})
+        self.assertEqual(aa['action'], 'close')
+        cabinet = {'position_xyz': [0.70, -0.25, 0.11], 'bbox_min_xyz': [0.58, -0.34, 0.01], 'bbox_max_xyz': [0.82, -0.15, 0.22]}
+        handle = {'position_xyz': [0.70, -0.02, 0.04], 'bbox_min_xyz': [0.66, -0.04, 0.03], 'bbox_max_xyz': [0.74, 0.0, 0.05]}
+        close_cands = backend._build_articulated_pull_candidates('drawer handle#1', handle, parent_entry=cabinet, distance_m=0.16, action='close')
+        self.assertEqual(close_cands[0]['action'], 'close')
+        self.assertEqual(close_cands[0]['pull_dir_xyz'], [0.0, -1.0, 0.0])  # inward toward cabinet (-Y)!
 
 
 if __name__ == '__main__':

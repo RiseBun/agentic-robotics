@@ -21,11 +21,12 @@ const pyBin = path.join(repoRoot, ".venv-libero", "bin", "python");
 
 function parseArgs(argv) {
   const args = {
-    mode: "verified", // "verified" | "verified_v3" | "baseline"
+    mode: "verified", // "verified" | "verified_v3" | "dual_system" | "baseline"
     suite: "libero_spatial",
     tasks: [0, 1, 2, 3, 4],
     seeds: [1, 2],
     maxDecisions: 28,
+    maxDecisionsSet: false,
     recordDataset: false,
     graspRim: null,
     v2sScene: null,
@@ -48,7 +49,7 @@ function parseArgs(argv) {
       for (let s = a; s <= b; s++) args.seeds.push(s);
       i++;
     }
-    else if (k === "--max-decisions" && v) { args.maxDecisions = Number(v); i++; }
+    else if (k === "--max-decisions" && v) { args.maxDecisions = Number(v); args.maxDecisionsSet = true; i++; }
     else if (k === "--record-dataset") { args.recordDataset = true; }
     else if (k === "--grasp-rim" && v) { args.graspRim = v.trim(); i++; }
     else if (k === "--v2s-scene" && v) { args.v2sScene = path.isAbsolute(v) ? v : path.join(repoRoot, v); args.suite = "video2sim"; args.tasks = [0]; i++; }
@@ -60,6 +61,9 @@ function parseArgs(argv) {
       i++;
     }
     else if (k === "--out" && v) { args.out = path.isAbsolute(v) ? v : path.join(repoRoot, v); i++; }
+  }
+  if (!args.maxDecisionsSet && (args.suite === "libero_10" || args.suite === "libero_goal")) {
+    args.maxDecisions = 38;
   }
   return args;
 }
@@ -80,18 +84,18 @@ ${mode === "dual_system" ? `
 Registered Primitives:
 [Perception & Grounding]
 1. localize_3d: {"query": string, "camera"?: "overview"|"wrist"}
-   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 6 instances (id like "object#0", "object#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, a ZOOMED high-resolution candidate crop contact sheet showing each candidate #0, #1, ... side-by-side with its 3D dimensions (WxDxH cm), AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, same_or_overlapping_with) computed strictly from public RGB-D geometry.
+   - Segments open-vocabulary objects via calibrated RGB-D. Returns up to 6 instances (id like "object#0", "object#1") with 3D coordinates, a Set-of-Mark (#0, #1, ...) image, a ZOOMED high-resolution candidate crop contact sheet showing each candidate #0, #1, ... side-by-side with its 3D dimensions (WxDxH cm), AND a deterministic 3D spatial_relations graph (on_top_of, inside_compartment_of, next_to, between, same_or_overlapping_with, AND same_class_ordering with explicit BOTTOM/MIDDLE/TOP vertical layers and LEFT/RIGHT horizontal order!) computed strictly from public RGB-D geometry.
 2. look_at: {"target_xyz": [x,y,z], "camera"?: "wrist", "distance_m"?: 0.15..0.80}
    - Moves the wrist camera directly over target_xyz and returns a close-up wrist RGB image! Use this whenever a zoomed overview crop is still ambiguous (e.g. similar bottles/cans/packages where you need to read fine details or labels).
 
 [Contracted Embodiment-Aware S1 Transactional Primitives — PREFERRED!]
 3. execute_grasp_transaction: {"arm": "primary", "target": string, "max_retries"?: 1..4}
    - S1 closed-loop grasp using robot URDF + cuRobo 6-DoF candidate search (open -> full-collision approach -> narrow-corridor descend -> close -> lift -> mandatory 3-valued holding verification + Tabu retry).
-4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20, "relation"?: "on"|"inside"}
-   - S1 closed-loop center-aligned placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on/inside + empty_gripper verification with active occlusion/multi-view wrist retry).
-   - Use relation="inside" for containers (basket, open drawer, box) and relation="on" (default) for surfaces (plate, stove, cabinet top, rack, bowl).
-5. execute_articulated_transaction: {"arm": "primary", "target": string, "parent_object"?: string, "distance_m"?: 0.04..0.30, "direction_xy"?: [dx,dy], "max_retries"?: 1..4}
-   - S1 embodiment-aware 6-DoF articulated pull/open! S2 only names the handle target (e.g. "drawer handle#2") and parent container (e.g. "wooden cabinet#0"); S1 automatically infers the outward pull normal and searches a multi-tilt SO(3) manifold (78 deg -> 64 deg -> 48 deg -> 0 deg) via robot URDF + cuRobo to pull smoothly without colliding with the cabinet, then verifies 3D handle displacement!
+4. execute_place_transaction: {"arm": "primary", "target": string, "held_object"?: string, "clearance_m"?: 0.03..0.20, "relation"?: "on"|"inside", "offset_xy"?: [dx,dy]}
+   - S1 closed-loop center-aligned placement (full-collision approach -> narrow-corridor descend -> release -> retract -> mandatory 3-valued on/inside + empty_gripper verification with active occlusion/multi-view wrist retry AND automatic multi-object de-confliction when placing a 2nd item into/onto the same container/surface!).
+   - Use relation="inside" for containers (basket, open drawer, box) and relation="on" (default) for surfaces (plate, stove, cabinet top, rack, bowl). Use optional offset_xy ([dx,dy] in [-0.15,0.15]) if asked to place beside/to the right/left of a landmark.
+5. execute_articulated_transaction: {"arm": "primary", "target": string, "parent_object"?: string, "action"?: "open"|"close", "distance_m"?: 0.04..0.30, "direction_xy"?: [dx,dy], "max_retries"?: 1..4}
+   - S1 embodiment-aware 6-DoF articulated open/close! S2 only names the handle target (e.g. "drawer handle#2"), parent container (e.g. "wooden cabinet#0"), and action ("open" default, or "close" to push an open drawer shut); S1 automatically infers the outward normal, searches a multi-tilt SO(3) manifold via robot URDF + cuRobo, and verifies 3D handle displacement!
 6. execute_push_transaction: {"arm": "primary", "target": string, "goal_xyz": [x,y,z], "clearance_z"?: 0.005..0.15}
    - S1 embodiment-aware contact push! Automatically closes jaws as a pusher, searches feasible direct or 2-leg obstacle-clearing trajectories via robot URDF + cuRobo, pushes target toward goal_xyz, retracts, and verifies 3D displacement.
 
@@ -110,15 +114,19 @@ Recommended Workflow (fast, 4-7 decisions total!):
 2. Carefully inspect the ZOOMED candidate crop contact sheet (#0, #1, #2, ...) to read package labels, colors, shapes, and 3D dimensions (WxDxH cm) before choosing an instance!
    - If two similar items (e.g. two bottles or two cans) cannot be confidently distinguished from the zoomed overview crop, call look_at(target_xyz=..., camera="wrist", distance_m=0.22) on the top candidate to inspect its label up close before grasping!
    - Whenever multiple identical objects exist and the instruction specifies a spatial relation, ALSO localize the spatial landmark(s) and strictly match spatial_relations:
+     * "top / middle / bottom layer of the drawer" -> read spatial_relations.same_class_ordering ("vertical_layers[drawer handle]: ... is BOTTOM | ... is MIDDLE | ... is TOP") and pick the EXACT matching handle ID!
+     * "left / right X" (e.g. "left plate", "right plate") -> read spatial_relations.same_class_ordering ("horizontal_lr[plate]: ... is LEFT | ... is RIGHT") and pick the EXACT matching ID!
      * "in / inside / in the top layer / in the drawer of X" -> pick the instance with "inside_compartment_of X" (inside X's 3D z-range, NOT "on_top_of X"!).
      * "on / on top of X" -> pick the instance with "on_top_of X" (above X's top surface; also check z_range is elevated above tabletop!).
      * "between X and Y" -> localize both X and Y and pick the instance listed in between_relations!
      * "next to X" -> pick the instance with "next_to X" (smallest xy_distance_m to X).
 3. For pick-and-place: call execute_grasp_transaction(arm="primary", target="<exact_id>"), then execute_place_transaction(arm="primary", target="<dest_id>", held_object="<exact_id>", relation="inside" or "on").
-   - For opening a drawer layer (e.g. "open the middle/top layer of the drawer"): localize BOTH "wooden cabinet" AND "drawer handle", select the handle matching the requested layer by its 3D z coordinate (top = highest z, middle = middle z, bottom = lowest z), and call execute_articulated_transaction(arm="primary", target="<handle_id>", parent_object="wooden cabinet#0", distance_m=0.16)!
-   - For composite "open drawer and put X inside": first open the drawer with execute_articulated_transaction, THEN re-localize the open drawer/object, grasp X with execute_grasp_transaction, and place X inside the opened drawer!
+   - For MULTI-OBJECT / MULTI-STEP tasks (check "task_subgoals_checklist" in the observation!): complete EVERY subgoal sequentially! After subgoal 1's execute_place_transaction returns status="verified", proceed immediately to localize/grasp/place subgoal 2 (do NOT call finish until ALL required subgoals are verified!). Always localize distinct visual categories separately (e.g. call localize_3d("box") for boxes like butter/cream cheese and localize_3d("can") for cans like alphabet soup/tomato sauce, and carefully compare zoomed crops so you never confuse cream cheese with butter!).
+   - For opening a drawer layer (e.g. "open the middle/top layer of the drawer"): localize BOTH "wooden cabinet" AND "drawer handle", strictly read spatial_relations.same_class_ordering to select the exact handle (TOP / MIDDLE / BOTTOM), and call execute_articulated_transaction(arm="primary", target="<handle_id>", parent_object="wooden cabinet#0", action="open", distance_m=0.16)!
+   - For composite "open drawer and put X inside": first open the exact drawer with execute_articulated_transaction(action="open"). When it succeeds, it automatically returns opened_cavity_target="opened_drawer_cavity" (the exact 3D interior tray of the opened drawer — NEVER place onto "wooden cabinet" or "open drawer" which includes the cabinet roof!). Grasp X with execute_grasp_transaction, then place X directly into target="opened_drawer_cavity" with relation="inside"!
+   - For "... and close it" after placing into a drawer: re-localize "drawer handle" and call execute_articulated_transaction(arm="primary", target="<handle_id>", parent_object="wooden cabinet#0", action="close", distance_m=0.16)!
    - For pushing an object toward a target region (e.g. "push the plate to the front of the stove"): localize both objects and call execute_push_transaction(arm="primary", target="<obj_id>", goal_xyz=[gx, gy, gz])!
-4. Once the final transaction returns status="verified", call finish immediately! If it returns "failed" or "unknown", read the feasibility_feedback / verification message and adapt your strategy.
+4. Once ALL subgoals in the instruction are physically verified, call finish immediately! If any transaction returns "failed" or "unknown", read the feasibility_feedback / verification message and adapt your strategy.
 
 Reply with EXACTLY ONE JSON object (no markdown fences, no extra prose). Put "reasoning" FIRST so you explicitly verify the exact spatial_relations match before naming target:
 - To run a primitive:
@@ -251,49 +259,118 @@ async function callVllm(vllmUrl, model, messages, temperature = 0.0) {
   return { content, usage: data.usage || {}, elapsedMs };
 }
 
-function defaultGoalForTask(suite, taskId, language) {
-  // General structural goal extraction across open-vocabulary manipulation suites (pick-place, articulated open, push)
-  const lang = String(language || "").trim().toLowerCase();
-  const inMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+(?:in|into|inside)(?:\s+(?:the\s+)?([a-z][a-z\s]{1,32}?))?\s*\.?$/i);
-  if (inMatch) {
-    const container = (inMatch[1] || "drawer").trim();
-    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|into|inside|next|between)\b/i);
-    const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
-    return {
-      all: [
-        { predicate: "inside", object: obj, container },
-        { predicate: "empty_gripper" },
-      ],
-    };
+function cleanNounPhrase(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^(?:the|a|an)\s+/i, "")
+    .replace(/^akita\s+/i, "")
+    .replace(/\.$/, "")
+    .trim();
+}
+
+function parseSingleClauseSubgoal(clause) {
+  const c = String(clause || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!c) return null;
+  if (/\bclose\b/.test(c)) {
+    return { kind: "close_articulated", desc: clause.trim(), predicate: "moved", object: "drawer handle", min_distance_m: 0.05 };
   }
-  const onMatch = lang.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+on(?:to)?\s+(?:the\s+(?:top\s+of\s+the\s+)?)?([a-z][a-z\s]{1,32}?)\s*\.?$/i);
-  if (onMatch) {
-    let support = onMatch[1].trim();
-    if (support === "drawer") support = "wooden cabinet";
-    const objMatch = lang.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
-    const obj = (objMatch?.[1] || "object").replace(/^akita\s+/i, "").trim();
-    return {
-      all: [
-        { predicate: "on", object: obj, support },
-        { predicate: "empty_gripper" },
-      ],
-    };
+  if (/\bopen\b/.test(c) && /\b(?:drawer|microwave|cabinet|door)\b/.test(c)) {
+    return { kind: "open_articulated", desc: clause.trim(), predicate: "moved", object: "drawer handle", min_distance_m: 0.05 };
   }
-  if (/\bopen\b/.test(lang) && /\bdrawer\b/.test(lang)) {
-    return {
-      all: [
-        { predicate: "moved", object: "drawer handle", min_distance_m: 0.05 },
-        { predicate: "empty_gripper" },
-      ],
-    };
-  }
-  const pushMatch = lang.match(/\bpush\s+(?:the\s+)?([a-z][a-z\s]{1,24}?)\s+(?:to|into|onto|toward)\b/i);
+  const pushMatch = c.match(/\bpush\s+(?:the\s+)?([a-z][a-z\s]{1,28}?)\s+(?:to|into|onto|toward)\b/i);
   if (pushMatch) {
-    return {
-      all: [{ predicate: "moved", object: pushMatch[1].trim(), min_distance_m: 0.05 }],
-    };
+    return { kind: "push", desc: clause.trim(), predicate: "moved", object: cleanNounPhrase(pushMatch[1]), min_distance_m: 0.05 };
   }
-  return { all: [{ predicate: "empty_gripper" }] };
+  const inMatch = c.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+(?:in|into|inside)(?:\s+(?:the\s+)?([a-z][a-z\s]{1,36}?))?$/i);
+  if (inMatch) {
+    const container = cleanNounPhrase(inMatch[1] || "drawer");
+    const objMatch = c.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put|place|set)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|into|inside|next|between)\b/i);
+    const obj = cleanNounPhrase(objMatch?.[1] || "object");
+    return { kind: "place_inside", desc: clause.trim(), predicate: "inside", object: obj, container };
+  }
+  const besideMatch = c.match(/\b(?:place|put|set)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+to\s+the\s+(?:left|right)\s+of\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)$/i);
+  if (besideMatch) {
+    return { kind: "place_beside", desc: clause.trim(), predicate: "moved", object: cleanNounPhrase(besideMatch[1]), min_distance_m: 0.05 };
+  }
+  const onMatch = c.match(/\b(?:place|put|set)\s+(?:it|the\s+.+?)\s+on(?:to)?\s+(?:the\s+(?:top\s+of\s+the\s+)?)?([a-z][a-z\s]{1,36}?)$/i);
+  if (onMatch) {
+    let support = cleanNounPhrase(onMatch[1]);
+    if (support === "drawer") support = "wooden cabinet";
+    const objMatch = c.match(/\b(?:pick(?:\s+up)?|lift|grab|take|put|place|set)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(?:and|from|on|in|next|between)\b/i);
+    const obj = cleanNounPhrase(objMatch?.[1] || "object");
+    return { kind: "place_on", desc: clause.trim(), predicate: "on", object: obj, support };
+  }
+  return null;
+}
+
+function extractSubgoals(language) {
+  // General compositional subgoal decomposition from open-vocabulary English instructions (zero task-ID hardcoding!)
+  const lang = String(language || "").trim().toLowerCase().replace(/\.$/, "");
+
+  // Pattern 1: "put both the X and the Y in/into/on the Z"
+  const bothTwo = lang.match(
+    /\b(?:put|place)\s+both\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+and\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(in|into|inside|on|onto)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)$/i
+  );
+  if (bothTwo) {
+    const obj1 = cleanNounPhrase(bothTwo[1]);
+    const obj2 = cleanNounPhrase(bothTwo[2]);
+    const isInside = /^in/.test(bothTwo[3]);
+    const dest = cleanNounPhrase(bothTwo[4]);
+    return [
+      isInside
+        ? { kind: "place_inside", desc: `put ${obj1} inside ${dest}`, predicate: "inside", object: obj1, container: dest }
+        : { kind: "place_on", desc: `put ${obj1} on ${dest}`, predicate: "on", object: obj1, support: dest },
+      isInside
+        ? { kind: "place_inside", desc: `put ${obj2} inside ${dest}`, predicate: "inside", object: obj2, container: dest }
+        : { kind: "place_on", desc: `put ${obj2} on ${dest}`, predicate: "on", object: obj2, support: dest },
+    ];
+  }
+
+  // Pattern 2: "put both <plural objects> on/in the Z" (e.g. "put both moka pots on the stove")
+  const bothPlural = lang.match(
+    /\b(?:put|place)\s+both\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)\s+(in|into|inside|on|onto)\s+(?:the\s+)?([a-z][a-z\s]{1,32}?)$/i
+  );
+  if (bothPlural) {
+    const singular = cleanNounPhrase(bothPlural[1]).replace(/s$/, "");
+    const isInside = /^in/.test(bothPlural[2]);
+    const dest = cleanNounPhrase(bothPlural[3]);
+    return [
+      isInside
+        ? { kind: "place_inside", desc: `put first ${singular} inside ${dest}`, predicate: "inside", object: singular, container: dest }
+        : { kind: "place_on", desc: `put first ${singular} on ${dest}`, predicate: "on", object: singular, support: dest },
+      isInside
+        ? { kind: "place_inside", desc: `put second ${singular} inside ${dest}`, predicate: "inside", object: singular, container: dest }
+        : { kind: "place_on", desc: `put second ${singular} on ${dest}`, predicate: "on", object: singular, support: dest },
+    ];
+  }
+
+  // Pattern 3: Two sequential action clauses joined by "and <verb>" (e.g. "open ... and put ...", "put ... and put ...", "put ... and close it")
+  const compound = lang.match(/^(.+?)\s+and\s+((?:put|place|set|open|close|push|turn)\b.+)$/i);
+  if (compound && !/\bpick(?:\s+up)?\b/.test(compound[1])) {
+    const sg1 = parseSingleClauseSubgoal(compound[1]);
+    const sg2 = parseSingleClauseSubgoal(compound[2]);
+    if (sg1 && sg2) {
+      return [sg1, sg2];
+    }
+  }
+
+  // Pattern 4: Single-subgoal instruction (all libero_spatial, libero_object, single-step libero_goal, video2sim)
+  const single = parseSingleClauseSubgoal(lang);
+  return single ? [single] : [];
+}
+
+function defaultGoalForTask(suite, taskId, language) {
+  const subgoals = extractSubgoals(language);
+  if (subgoals.length === 0) {
+    return { all: [{ predicate: "empty_gripper" }] };
+  }
+  const preds = subgoals.map((sg) => {
+    if (sg.predicate === "inside") return { predicate: "inside", object: sg.object, container: sg.container };
+    if (sg.predicate === "on") return { predicate: "on", object: sg.object, support: sg.support };
+    return { predicate: "moved", object: sg.object, min_distance_m: sg.min_distance_m || 0.05 };
+  });
+  preds.push({ predicate: "empty_gripper" });
+  return { all: preds };
 }
 
 async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed) {
@@ -309,7 +386,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     seed,
     init_mode: "saved",
     goal: { all: [{ predicate: "empty_gripper" }] },
-    limits: { decisions: Math.max(28, args.maxDecisions), calls: 90, motion_steps: 6000, wall_seconds: 420 },
+    limits: { decisions: Math.max(40, args.maxDecisions), calls: 120, motion_steps: 10000, wall_seconds: 600 },
   });
   const epId = created.id;
 
@@ -329,9 +406,11 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
   }
   const taskMeta = obs.task_metadata;
   const language = taskMeta.language;
+  const requiredSubgoals = extractSubgoals(language);
   const goal = defaultGoalForTask(args.suite, taskId, language);
 
   const trace = [];
+  const completedSubgoals = []; // strictly verified S1 transactions completed so far!
   let verifyRejections = 0;
   let verifyStateFails = 0;
   let jsonParseErrors = 0;
@@ -383,7 +462,19 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
             spatial_relations: {
               relations: obs.spatial_relations?.relations || [],
               between_relations: obs.spatial_relations?.between_relations || [],
+              same_class_ordering: obs.spatial_relations?.same_class_ordering || [],
             },
+            ...(requiredSubgoals.length >= 2
+              ? {
+                  task_subgoals_checklist: {
+                    total_required: requiredSubgoals.length,
+                    required_subgoals: requiredSubgoals.map((sg, idx) => `${idx + 1}. ${sg.desc}`),
+                    completed_verified_count: completedSubgoals.length,
+                    completed_verified: completedSubgoals.map((c) => `${c.kind}(${c.object}${c.dest ? ` -> ${c.dest}` : ""})`),
+                    remaining_count: Math.max(0, requiredSubgoals.length - completedSubgoals.length),
+                  },
+                }
+              : {}),
           }
         : {}),
       ...(args.mode === "dual_system"
@@ -470,19 +561,53 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       }
 
       // Arm B: 3-valued public verification gate via runtime!
-      // Verify using the exact public localized object & destination aliases so anti-FP checks the exact origin & open-vocab visual query!
-      const verifyPreds = goal.all.map((c) => {
-        if (c.predicate === "on") {
-          return { ...c, object: targetObjAlias || c.object, support: destObjAlias || c.support };
+      // Multi-subgoal completeness gate: prevent premature finish before ALL required subgoals are physically verified!
+      if (requiredSubgoals.length >= 2 && !fastSkillVerified && completedSubgoals.length < requiredSubgoals.length) {
+        verifyRejections += 1;
+        const verRes = {
+          status: "failed",
+          reason: "incomplete_multi_subgoal_task",
+          required_subgoals: requiredSubgoals.map((sg) => sg.desc),
+          completed_subgoals: completedSubgoals,
+        };
+        trace.push({ step, decision: "finish_rejected", verification: verRes, elapsedMs: llm.elapsedMs });
+        history.push({
+          role: "user",
+          content: `FINISH REJECTED (multi-subgoal gate): Task "${language}" requires ${requiredSubgoals.length} subgoals (${requiredSubgoals.map((s) => s.desc).join(" ; ")}), but only ${completedSubgoals.length} verified transaction(s) have completed so far (${JSON.stringify(completedSubgoals)}). Complete the remaining subgoal(s) before calling finish!`,
+        });
+        continue;
+      }
+
+      // Build final public verify_state predicates covering ALL completed subgoals (or single-subgoal default) + empty_gripper!
+      let verifyPreds;
+      if (requiredSubgoals.length >= 2 && completedSubgoals.length >= 2) {
+        const hasClose = completedSubgoals.some((c) => c.kind === "close_articulated");
+        verifyPreds = [];
+        for (const cs of completedSubgoals) {
+          if (cs.kind === "place_inside") {
+            // If a subsequent close_articulated hid the object inside a closed drawer, trust the verified pre-close placement + verify closed drawer!
+            if (!hasClose) verifyPreds.push({ predicate: "inside", object: cs.object, container: cs.dest });
+          } else if (cs.kind === "place_on") {
+            verifyPreds.push({ predicate: "on", object: cs.object, support: cs.dest });
+          } else if (cs.kind === "open_articulated" || cs.kind === "close_articulated" || cs.kind === "push") {
+            verifyPreds.push({ predicate: "moved", object: cs.object, min_distance_m: 0.05 });
+          }
         }
-        if (c.predicate === "inside") {
-          return { ...c, object: targetObjAlias || c.object, container: destObjAlias || c.container };
-        }
-        if (c.predicate === "moved") {
-          return { ...c, object: movedObjAlias || targetObjAlias || c.object };
-        }
-        return c;
-      });
+        verifyPreds.push({ predicate: "empty_gripper" });
+      } else {
+        verifyPreds = goal.all.map((c) => {
+          if (c.predicate === "on") {
+            return { ...c, object: targetObjAlias || c.object, support: destObjAlias || c.support };
+          }
+          if (c.predicate === "inside") {
+            return { ...c, object: targetObjAlias || c.object, container: destObjAlias || c.container };
+          }
+          if (c.predicate === "moved") {
+            return { ...c, object: movedObjAlias || targetObjAlias || c.object };
+          }
+          return c;
+        });
+      }
       let verRes;
       try {
         // Run verify_state through the runtime plan + skill execution so it's recorded cleanly in episode trace!
@@ -591,6 +716,24 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       if (["verify_state", "execute_grasp_transaction", "execute_place_transaction", "execute_articulated_transaction", "execute_push_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
         verifyStateFails += 1;
       }
+      // Record strictly verified S1 subgoal transactions for long-horizon multi-step tracking!
+      if (pres.status === "verified") {
+        if (prim.name === "execute_place_transaction") {
+          const objKey = pres.held_object || targetObjAlias || "object";
+          const destKey = pres.target || destObjAlias || "destination";
+          const kind = (pres.relation || prim.arguments?.relation) === "inside" ? "place_inside" : "place_on";
+          if (!completedSubgoals.some((c) => c.kind === kind && c.object === objKey && c.dest === destKey)) {
+            completedSubgoals.push({ step, kind, object: objKey, dest: destKey });
+          }
+        } else if (prim.name === "execute_articulated_transaction") {
+          const objKey = pres.target || movedObjAlias || "drawer handle";
+          const kind = (pres.action || prim.arguments?.action) === "close" ? "close_articulated" : "open_articulated";
+          completedSubgoals.push({ step, kind, object: objKey, dest: pres.parent_object || null });
+        } else if (prim.name === "execute_push_transaction") {
+          const objKey = pres.target || movedObjAlias || "object";
+          completedSubgoals.push({ step, kind: "push", object: objKey, dest: null });
+        }
+      }
       if (prim.name === "execute_learned_skill") {
         fastSkillAttempted = true;
         fastSkillWallSec += Number(pres.wall_sec || 0);
@@ -634,6 +777,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
               spatial_relations: {
                 relations: pres.spatial_relations.relations || [],
                 between_relations: pres.spatial_relations.between_relations || [],
+                same_class_ordering: pres.spatial_relations.same_class_ordering || [],
               },
             }
           : pres;

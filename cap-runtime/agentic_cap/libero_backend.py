@@ -31,7 +31,7 @@ from .robot_primitives import (
     validate_primitive_call,
 )
 
-LIBERO_LIMITS = dict(decisions=28, calls=90, motion_steps=6000, wall_seconds=600)
+LIBERO_LIMITS = dict(decisions=42, calls=120, motion_steps=10000, wall_seconds=720)
 VALID_PREDICATES = {'holding', 'on', 'inside', 'empty_gripper', 'moved'}
 ID_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_-]{0,63}$')
 
@@ -50,10 +50,10 @@ TRANSACTIONAL_PRIMITIVE_SPECS = {
     'execute_place_transaction': dict(
         family='transactional_macro',
         kind='primitive',
-        description='Atomic center-aligned placement transaction (approach -> narrow-corridor descend -> release -> retract -> 3-valued on/inside + empty_gripper check with active occlusion retry).',
+        description='Atomic center-aligned placement transaction (approach -> narrow-corridor descend -> release -> retract -> 3-valued on/inside + empty_gripper check with active occlusion retry and automatic multi-object de-confliction).',
         required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
         parameters=['arm', 'target'],
-        optional_parameters=['held_object', 'clearance_m', 'relation'],
+        optional_parameters=['held_object', 'clearance_m', 'relation', 'offset_xy'],
         requires=[],
         ensures=[],
         effects=[],
@@ -61,10 +61,10 @@ TRANSACTIONAL_PRIMITIVE_SPECS = {
     'execute_articulated_transaction': dict(
         family='transactional_macro',
         kind='primitive',
-        description='Embodiment-aware 6-DoF articulated pull/open transaction (S1 samples multi-tilt SO(3) handle grasps using robot URDF + cuRobo feasibility, pulls smoothly along inferred/specified outward axis, releases, and verifies handle displacement).',
+        description='Embodiment-aware 6-DoF articulated open/close transaction (S1 samples multi-tilt SO(3) handle grasps to pull open or closes jaws to push shut along inferred/specified outward axis, then verifies handle displacement).',
         required_capabilities=['single_arm', 'end_effector', 'rgbd_perception', 'collision_planner'],
         parameters=['arm', 'target'],
-        optional_parameters=['parent_object', 'distance_m', 'direction_xy', 'max_retries'],
+        optional_parameters=['parent_object', 'distance_m', 'direction_xy', 'max_retries', 'action'],
         requires=[],
         ensures=[],
         effects=[],
@@ -143,7 +143,17 @@ def validate_libero_skill_call(profile, name, arguments):
             if 'relation' in args:
                 if args['relation'] not in {'on', 'inside'}:
                     raise ValueError('relation must be "on" or "inside"')
+            if 'offset_xy' in args:
+                oxy = args['offset_xy']
+                if not isinstance(oxy, list) or len(oxy) != 2 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in oxy):
+                    raise ValueError('offset_xy must be [dx, dy]')
+                if not (-0.15 <= float(oxy[0]) <= 0.15 and -0.15 <= float(oxy[1]) <= 0.15):
+                    raise ValueError('offset_xy values must be in [-0.15, 0.15]')
+                args['offset_xy'] = [float(oxy[0]), float(oxy[1])]
         if name == 'execute_articulated_transaction':
+            if 'action' in args:
+                if args['action'] not in {'open', 'close'}:
+                    raise ValueError('action must be "open" or "close"')
             if 'parent_object' in args:
                 if not isinstance(args['parent_object'], str) or not args['parent_object'].strip():
                     raise ValueError('parent_object must be a non-empty string')
@@ -668,6 +678,7 @@ class LiberoBackend:
         self.active_grasp_offset_xy = [0.0, 0.0]
         self.active_grasp_quat_wxyz = [0.0, 1.0, 0.0, 0.0]
         self.failed_grasp_keys = set()
+        self.container_placements = {}
         self.last_goal_verification = None
         self.record_dataset = False
         self.dataset_img_size = 128
@@ -883,6 +894,7 @@ class LiberoBackend:
                     'bbox_min_xyz': v['bbox_min_xyz'],
                     'bbox_max_xyz': v['bbox_max_xyz'],
                     'extent_xyz': v['extent_xyz'],
+                    'uv_center': v.get('uv_center'),
                     'score': v.get('score'),
                     'camera': v.get('camera'),
                 }
@@ -991,9 +1003,32 @@ class LiberoBackend:
             geom['camera'] = cam_key
             geom['mask'] = mask
             kept.append(geom)
-            if len(kept) >= 6:
+            if len(kept) >= 8:
                 break
-        return cam_key, cam, kept
+        # Prune composite-union masks (zero GT): if mask A covers >=65% of two or more smaller masks B, C
+        # from the same query (e.g. SAM3 merging two adjacent drawer handles), drop the composite union A!
+        if len(kept) >= 3:
+            pruned = []
+            for i, gi in enumerate(kept):
+                mi = gi['mask']
+                ai = int(mi.sum())
+                covered_children = 0
+                for j, gj in enumerate(kept):
+                    if i == j:
+                        continue
+                    mj = gj['mask']
+                    aj = int(mj.sum())
+                    if aj >= ai * 0.85:
+                        continue
+                    inter = int(np.logical_and(mi, mj).sum())
+                    if aj > 0 and (inter / aj) >= 0.65:
+                        covered_children += 1
+                if covered_children >= 2:
+                    continue
+                pruned.append(gi)
+            if pruned:
+                kept = pruned
+        return cam_key, cam, kept[:6]
 
     def _plan_pose(self, segment, xyz, quat_wxyz, exclude=None, held_bounds_xyz=None, contact_corridor=None, corridor_radius=0.095, z_min=-0.025, z_max=0.70):
         from cap_harness.contracts import PlanningScene, PointCloud, Pose
@@ -1173,7 +1208,12 @@ class LiberoBackend:
                                         gripper_normalized=grip_norm, command=cmd))
                     continue
                 _, _, obj_insts = self._segment_instances(_base_query(obj), 'overview')
-                _, _, sup_insts = self._segment_instances(_base_query(sup), 'overview')
+                if _base_query(sup) == 'opened_drawer_cavity':
+                    with self._obs_lock:
+                        cached_cav = self.objects.get(sup) or self.objects.get('opened_drawer_cavity')
+                    sup_insts = [cached_cav] if cached_cav is not None else []
+                else:
+                    _, _, sup_insts = self._segment_instances(_base_query(sup), 'overview')
                 if not sup_insts:
                     # Fallback to previously cached static support/container if currently partially occluded
                     with self._obs_lock:
@@ -1197,7 +1237,7 @@ class LiberoBackend:
                 sup_hi = np.asarray(sup_g['bbox_max_xyz'], dtype=np.float64)
                 sup_center = (sup_lo + sup_hi) / 2.0
                 sup_radius = float(max(sup_hi[0] - sup_lo[0], sup_hi[1] - sup_lo[1]) / 2.0)
-                xy_tol = max(0.075, sup_radius + 0.015)
+                xy_tol = max(0.065, sup_radius + 0.015) if pred == 'inside' else max(0.060, sup_radius)
 
                 best_dist = 999.0
                 matched = None
@@ -1382,7 +1422,7 @@ class LiberoBackend:
         app_z = float(min(0.56, hi[2] + 0.12))
         lift_z = float(min(0.58, hi[2] + 0.14))
 
-        if max(ex, ey) > 0.072:
+        if min(ex, ey) > 0.072:
             rim_z = float(max(lo[2] + 0.015, hi[2] - 0.015))
             rim_specs = [
                 ([center[0], hi[1] - 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_plus_y'),
@@ -1409,8 +1449,18 @@ class LiberoBackend:
                     provider=f'measured_rim_geometry:{tag}',
                 ))
         else:
-            gz = float(max(lo[2] + 0.012, hi[2] - min(0.045, ez * 0.35)))
-            for idx, (q, tag) in enumerate((([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'))):
+            # Narrow-axis centroid grasp: works cleanly for cylinders, bottles, cans, AND solid rectangular boxes
+            # (e.g. 9cm x 4cm cream cheese / butter box where max(ex,ey)>7.2cm but min(ex,ey)<=7.2cm!).
+            if ez < 0.045:
+                gz = float(max(0.014, lo[2] + min(0.008, ez * 0.35)))
+            else:
+                gz = float(max(lo[2] + 0.012, hi[2] - min(0.045, ez * 0.35)))
+            # Put jaw opening axis along the NARROWER horizontal dimension FIRST (0.5cm deadband for square objects)!
+            if ex < ey - 0.005:
+                ori_pair = (([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'), ([0.0, 1.0, 0.0, 0.0], 'centroid_y'))
+            else:
+                ori_pair = (([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'))
+            for idx, (q, tag) in enumerate(ori_pair):
                 candidates.append(dict(
                     candidate_key=f'{target}:{tag}',
                     contact_xyz=[round(float(center[0]), 4), round(float(center[1]), 4), round(gz, 4)],
@@ -1462,23 +1512,54 @@ class LiberoBackend:
             pass
         return candidates[:max_candidates]
 
-    def _build_place_candidates(self, target, entry, clearance_m=0.055):
+    def _build_place_candidates(self, target, entry, clearance_m=0.055, offset_xy=None):
         lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
         hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
         center = (lo + hi) / 2.0
+        ext = hi - lo
+
+        # Multi-object placement de-confliction (zero GT): if explicit offset_xy is given, shift center by it;
+        # else if THIS SAME PHYSICAL destination (within its footprint, NOT a distant same-class instance like plate#0 vs plate#1!)
+        # already received a verified placement earlier in this episode, bias gently away along the major axis!
+        applied_shift = [0.0, 0.0]
+        if offset_xy is not None:
+            applied_shift = [float(offset_xy[0]), float(offset_xy[1])]
+        else:
+            dest_key = _base_query(target)
+            all_prev = self.container_placements.get(dest_key) or []
+            same_inst_rad = max(0.10, max(float(ext[0]), float(ext[1])) * 0.65)
+            prev_pts = [p for p in all_prev if float(np.linalg.norm(center[:2] - np.asarray(p, dtype=np.float64))) <= same_inst_rad]
+            if prev_pts and max(float(ext[0]), float(ext[1])) >= 0.14:
+                major_axis = 0 if float(ext[0]) >= float(ext[1]) else 1
+                shift_mag = min(0.036, max(0.024, float(ext[major_axis]) * 0.20))
+                # Pick sign (+ or -) maximizing distance from all previous placements on this destination
+                cand_a = center[:2].copy()
+                cand_b = center[:2].copy()
+                cand_a[major_axis] += shift_mag
+                cand_b[major_axis] -= shift_mag
+                min_a = min(float(np.linalg.norm(cand_a - np.asarray(p, dtype=np.float64))) for p in prev_pts)
+                min_b = min(float(np.linalg.norm(cand_b - np.asarray(p, dtype=np.float64))) for p in prev_pts)
+                chosen_sign = 1.0 if min_a >= min_b else -1.0
+                applied_shift[major_axis] = round(chosen_sign * shift_mag, 4)
+
+        target_center = center.copy()
+        target_center[0] += applied_shift[0]
+        target_center[1] += applied_shift[1]
+
         ox, oy = self.active_grasp_offset_xy if self.held_hint else [0.0, 0.0]
         grasp_q = list(self.active_grasp_quat_wxyz) if self.held_hint else [0.0, 1.0, 0.0, 0.0]
 
         candidates = []
         # Primary placement preserves grasp orientation so (ox, oy) translates rigidly without rotating!
-        px = float(center[0] + ox)
-        py = float(center[1] + oy)
+        px = float(target_center[0] + ox)
+        py = float(target_center[1] + oy)
         candidates.append(dict(
             contact_xyz=[round(px, 4), round(py, 4), round(float(hi[2] + clearance_m), 4)],
             approach_xyz=[round(px, 4), round(py, 4), round(float(min(0.56, hi[2] + 0.16)), 4)],
             quat_wxyz=grasp_q,
             applied_grasp_offset_xy=[round(ox, 4), round(oy, 4)],
-            support_center_xyz=[round(float(v), 4) for v in center],
+            applied_deconflict_shift_xy=applied_shift,
+            support_center_xyz=[round(float(v), 4) for v in target_center],
             score=0.94,
             provider='measured_support_surface:aligned_orientation',
         ))
@@ -1488,20 +1569,21 @@ class LiberoBackend:
             R_g = Rotation.from_quat([grasp_q[1], grasp_q[2], grasp_q[3], grasp_q[0]]).as_matrix()
             R_d = Rotation.from_quat([default_q[1], default_q[2], default_q[3], default_q[0]]).as_matrix()
             rot_off = (R_d @ R_g.T) @ np.array([ox, oy, 0.0], dtype=np.float64)
-            fx, fy = float(center[0] + rot_off[0]), float(center[1] + rot_off[1])
+            fx, fy = float(target_center[0] + rot_off[0]), float(target_center[1] + rot_off[1])
             candidates.append(dict(
                 contact_xyz=[round(fx, 4), round(fy, 4), round(float(hi[2] + clearance_m), 4)],
                 approach_xyz=[round(fx, 4), round(fy, 4), round(float(min(0.56, hi[2] + 0.16)), 4)],
                 quat_wxyz=default_q,
                 applied_grasp_offset_xy=[round(float(rot_off[0]), 4), round(float(rot_off[1]), 4)],
-                support_center_xyz=[round(float(v), 4) for v in center],
+                applied_deconflict_shift_xy=applied_shift,
+                support_center_xyz=[round(float(v), 4) for v in target_center],
                 score=0.88,
                 provider='measured_support_surface:default_yaw_fallback',
             ))
         return candidates
 
-    def _build_articulated_pull_candidates(self, target, entry, parent_entry=None, distance_m=0.16, direction_xy=None):
-        """Build a coordinate-free 6-DoF multi-tilt SO(3) handle-pull manifold for embodiment-aware cuRobo search."""
+    def _build_articulated_pull_candidates(self, target, entry, parent_entry=None, distance_m=0.16, direction_xy=None, action='open'):
+        """Build a coordinate-free 6-DoF multi-tilt SO(3) handle open/close manifold for embodiment-aware cuRobo search."""
         lo = np.asarray(entry['bbox_min_xyz'], dtype=np.float64)
         hi = np.asarray(entry['bbox_max_xyz'], dtype=np.float64)
         center = (lo + hi) / 2.0
@@ -1526,16 +1608,17 @@ class LiberoBackend:
             # Default: pull horizontally toward robot base (-X)
             u2 = np.array([-1.0, 0.0], dtype=np.float64)
 
-        pull_dir = np.array([u2[0], u2[1], 0.0], dtype=np.float64)
-        # Horizontal axis parallel to handle bar: x_axis = [0,0,1] x (-pull_dir)
-        x_axis = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), -pull_dir)
+        outward_dir = np.array([u2[0], u2[1], 0.0], dtype=np.float64)
+        motion_dir = (-outward_dir) if action == 'close' else outward_dir
+        # Horizontal axis parallel to handle bar: x_axis = [0,0,1] x (-outward_dir)
+        x_axis = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), -outward_dir)
         x_axis = x_axis / max(1e-6, float(np.linalg.norm(x_axis)))
 
         candidates = []
-        for idx, tilt_deg in enumerate((78.0, 64.0, 48.0, 0.0)):
+        for idx, tilt_deg in enumerate((48.0, 35.0, 0.0, 64.0)):
             rad = math.radians(tilt_deg)
-            # Tool +Z points into the handle (-pull_dir) tilted downward from horizontal
-            z_axis = -math.sin(rad) * pull_dir + math.cos(rad) * np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            # Tool +Z points into the handle (-outward_dir) tilted downward from horizontal
+            z_axis = -math.sin(rad) * outward_dir + math.cos(rad) * np.array([0.0, 0.0, -1.0], dtype=np.float64)
             z_axis = z_axis / max(1e-6, float(np.linalg.norm(z_axis)))
             # Tool +Y (jaw opening axis) = z_axis x x_axis -> vertical pinch at 78 deg, perpendicular hook at 0 deg!
             y_axis = np.cross(z_axis, x_axis)
@@ -1543,21 +1626,30 @@ class LiberoBackend:
             R = np.column_stack([x_axis, y_axis, z_axis])
             qw = Rotation.from_matrix(R).as_quat()[[3, 0, 1, 2]].tolist()
 
-            grasp_pt = center - pull_dir * 0.002
-            if tilt_deg >= 30.0:
-                app_pt = grasp_pt - z_axis * 0.105
+            if action == 'close':
+                # Closed-jaw front push: start just outside the handle face, push smoothly inward by distance_m!
+                grasp_pt = center + outward_dir * 0.015
+                app_pt = grasp_pt + outward_dir * 0.095 + np.array([0.0, 0.0, 0.03], dtype=np.float64)
+                pull_mid = grasp_pt + motion_dir * (float(distance_m) * 0.5)
+                pull_end = grasp_pt + motion_dir * float(distance_m)
+                retract_pt = pull_end + outward_dir * 0.09 + np.array([0.0, 0.0, 0.06], dtype=np.float64)
             else:
-                # Top-down hook approaches well above cabinet roof if known
-                roof_z = float(parent_entry['bbox_max_xyz'][2]) if parent_entry is not None else float(hi[2])
-                app_pt = np.array([grasp_pt[0], grasp_pt[1], min(0.56, max(roof_z + 0.12, grasp_pt[2] + 0.14))], dtype=np.float64)
-            pull_mid = grasp_pt + pull_dir * (float(distance_m) * 0.5)
-            pull_end = grasp_pt + pull_dir * float(distance_m)
-            retract_pt = pull_end + np.array([0.0, 0.0, 0.10], dtype=np.float64) if tilt_deg < 30.0 else (pull_end - z_axis * 0.08)
+                if tilt_deg >= 30.0:
+                    grasp_pt = center - outward_dir * 0.012 + np.array([0.0, 0.0, -0.002], dtype=np.float64)
+                    app_pt = grasp_pt - z_axis * 0.105
+                else:
+                    # Top-down perpendicular hook: approach slightly in front (+outward_dir) to clear upper handles!
+                    grasp_pt = center - outward_dir * 0.004
+                    app_pt = grasp_pt + outward_dir * 0.075 + np.array([0.0, 0.0, 0.06], dtype=np.float64)
+                pull_mid = grasp_pt + motion_dir * (float(distance_m) * 0.5)
+                pull_end = grasp_pt + motion_dir * float(distance_m)
+                retract_pt = pull_end + np.array([0.0, 0.0, 0.10], dtype=np.float64) if tilt_deg < 30.0 else (pull_end - z_axis * 0.08)
 
             candidates.append(dict(
-                candidate_key=f'{target}:pull_tilt_{int(tilt_deg)}',
+                candidate_key=f'{target}:{action}_tilt_{int(tilt_deg)}',
+                action=action,
                 tilt_deg=int(tilt_deg),
-                pull_dir_xyz=[round(float(v), 4) for v in pull_dir],
+                pull_dir_xyz=[round(float(v), 4) for v in motion_dir],
                 approach_xyz=[round(float(v), 4) for v in app_pt],
                 contact_xyz=[round(float(v), 4) for v in grasp_pt],
                 pull_mid_xyz=[round(float(v), 4) for v in pull_mid],
@@ -1565,7 +1657,7 @@ class LiberoBackend:
                 retract_xyz=[round(float(v), 4) for v in retract_pt],
                 quat_wxyz=[round(float(v), 5) for v in qw],
                 score=round(0.94 - idx * 0.04, 2),
-                provider=f'embodiment_6dof_manifold:tilt_{int(tilt_deg)}deg',
+                provider=f'embodiment_6dof_manifold:{action}_tilt_{int(tilt_deg)}deg',
             ))
         return candidates
 
@@ -1640,7 +1732,7 @@ class LiberoBackend:
             primary = public_instances[0]
             with b._obs_lock:
                 loc_summary = {
-                    k: {'bbox_min_xyz': v['bbox_min_xyz'], 'bbox_max_xyz': v['bbox_max_xyz'], 'position_xyz': v['position_xyz']}
+                    k: {'bbox_min_xyz': v['bbox_min_xyz'], 'bbox_max_xyz': v['bbox_max_xyz'], 'position_xyz': v['position_xyz'], 'uv_center': v.get('uv_center')}
                     for k, v in b.objects.items()
                 }
             return _finish('localize_3d', dict(
@@ -1941,10 +2033,10 @@ class LiberoBackend:
                 verification=last_ver,
             ))
 
-        def prim_execute_place_transaction(arm, target, held_object=None, clearance_m=None, relation=None):
-            """Contracted center-aligned placement transaction with 3-valued verification and active occlusion retry."""
+        def prim_execute_place_transaction(arm, target, held_object=None, clearance_m=None, relation=None, offset_xy=None):
+            """Contracted center-aligned placement transaction with 3-valued verification, active occlusion retry, and multi-object de-confliction."""
             a = _guard('execute_place_transaction', {k: v for k, v in dict(
-                arm=arm, target=target, held_object=held_object, clearance_m=clearance_m, relation=relation
+                arm=arm, target=target, held_object=held_object, clearance_m=clearance_m, relation=relation, offset_xy=offset_xy
             ).items() if v is not None})
             dest_name = a['target']
             obj_name = a.get('held_object') or b.last_grasped_target or b.held_hint
@@ -1954,7 +2046,7 @@ class LiberoBackend:
                     status='unknown', arm=a['arm'], target=dest_name,
                     reason='missing_held_object_reference',
                 ))
-            clearance = float(a.get('clearance_m', 0.055))
+            clearance = float(a.get('clearance_m', 0.042 if rel == 'on' else 0.055))
             entry = b._resolve_object_entry(dest_name)
             if entry is None:
                 return _finish('execute_place_transaction', dict(
@@ -1962,7 +2054,7 @@ class LiberoBackend:
                     reason='destination_not_localized',
                 ))
 
-            cands = b._build_place_candidates(dest_name, entry, clearance_m=clearance)
+            cands = b._build_place_candidates(dest_name, entry, clearance_m=clearance, offset_xy=a.get('offset_xy'))
             used_cand = None
             plan_errors = []
             for cand in cands:
@@ -2030,11 +2122,16 @@ class LiberoBackend:
                 except Exception:
                     pass
 
+            if ver.get('status') == 'verified':
+                sc = used_cand.get('support_center_xyz') or entry['position_xyz']
+                b.container_placements.setdefault(_base_query(dest_name), []).append([float(sc[0]), float(sc[1])])
+
             return _finish('execute_place_transaction', dict(
                 status=ver.get('status', 'unknown'),
                 arm=a['arm'],
                 target=dest_name,
                 held_object=obj_name,
+                relation=rel,
                 place_pose=used_cand,
                 active_occlusion_retried=active_occlusion_retried,
                 tcp_xyz=snap_post.get('tcp_xyz'),
@@ -2042,21 +2139,22 @@ class LiberoBackend:
                 verification=ver,
             ))
 
-        def prim_execute_articulated_transaction(arm, target, parent_object=None, distance_m=None, direction_xy=None, max_retries=None):
-            """Embodiment-aware 6-DoF articulated pull transaction (URDF + cuRobo multi-tilt search + 3D moved verification)."""
+        def prim_execute_articulated_transaction(arm, target, parent_object=None, distance_m=None, direction_xy=None, max_retries=None, action=None):
+            """Embodiment-aware 6-DoF articulated open/close transaction (URDF + cuRobo multi-tilt search + 3D moved verification)."""
             a = _guard('execute_articulated_transaction', {k: v for k, v in dict(
                 arm=arm, target=target, parent_object=parent_object, distance_m=distance_m,
-                direction_xy=direction_xy, max_retries=max_retries
+                direction_xy=direction_xy, max_retries=max_retries, action=action
             ).items() if v is not None})
             target_name = a['target']
             parent_name = a.get('parent_object')
             dist_m = float(a.get('distance_m', 0.16))
             max_tries = int(a.get('max_retries', 3))
+            art_action = a.get('action') or 'open'
 
             entry = b._resolve_object_entry(target_name)
             if entry is None:
                 return _finish('execute_articulated_transaction', dict(
-                    status='unknown', arm=a['arm'], target=target_name, reason='handle_not_localized', attempts=[],
+                    status='unknown', arm=a['arm'], target=target_name, action=art_action, reason='handle_not_localized', attempts=[],
                 ))
             parent_entry = b._resolve_object_entry(parent_name) if parent_name else None
             if parent_entry is None and not a.get('direction_xy'):
@@ -2077,8 +2175,13 @@ class LiberoBackend:
                     if best_p is not None:
                         parent_name, parent_entry = best_p
 
+            # Snapshot pre-action handle position so close/open measures displacement from THIS action!
+            pre_handle_pos = list(entry['position_xyz'])
+            with b._obs_lock:
+                b.baselines[target_name] = pre_handle_pos
+
             cands = b._build_articulated_pull_candidates(
-                target_name, entry, parent_entry=parent_entry, distance_m=dist_m, direction_xy=a.get('direction_xy')
+                target_name, entry, parent_entry=parent_entry, distance_m=dist_m, direction_xy=a.get('direction_xy'), action=art_action
             )
             filtered = [c for c in cands if c.get('candidate_key') not in b.failed_grasp_keys] or list(cands)
             contact_excludes = [x for x in (target_name, parent_name) if x]
@@ -2093,26 +2196,31 @@ class LiberoBackend:
                 end = np.asarray(cand['pull_end_xyz'], dtype=np.float64)
                 ret = np.asarray(cand['retract_xyz'], dtype=np.float64)
                 q = np.asarray(cand['quat_wxyz'], dtype=np.float64)
-                att = dict(candidate_key=ckey, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'])
+                att = dict(candidate_key=ckey, action=art_action, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'])
                 try:
                     snap_pre = e.observe()
-                    if snap_pre.get('last_gripper_command') != 'open' or (snap_pre.get('gripper_normalized') or 0.0) < 0.70:
-                        b._drive_gripper(segment, 1.0)
+                    if art_action == 'close':
+                        if snap_pre.get('last_gripper_command') != 'closed' or (snap_pre.get('gripper_normalized') or 1.0) > 0.25:
+                            b._drive_gripper(segment, 0.0)
+                    else:
+                        if snap_pre.get('last_gripper_command') != 'open' or (snap_pre.get('gripper_normalized') or 0.0) < 0.70:
+                            b._drive_gripper(segment, 1.0)
                     # 1. Full-collision pre-approach (proves URDF clears cabinet/surroundings at this tilt!)
                     traj_app = b._plan_pose(segment, app, q, exclude=None, contact_corridor=None)
                     b._move_trajectory(segment, traj_app)
-                    # 2. Target-excluded contact engagement onto handle bar
+                    # 2. Target-excluded contact engagement onto handle bar / drawer face
                     traj_in = b._plan_pose(segment, con, q, exclude=contact_excludes, contact_corridor=(app, con), corridor_radius=0.14)
                     b._move_trajectory(segment, traj_in)
-                    # 3. Clamp handle bar
-                    snap_grip = b._drive_gripper(segment, 0.0)
-                    att['handle_grip_normalized'] = round(float(snap_grip.get('gripper_normalized') or 0.0), 4)
-                    # 4. Two-step smooth articulated pull along outward normal
+                    # 3. Clamp handle bar (only for open/pull; close already pushes with closed jaws!)
+                    if art_action != 'close':
+                        snap_grip = b._drive_gripper(segment, 0.0)
+                        att['handle_grip_normalized'] = round(float(snap_grip.get('gripper_normalized') or 0.0), 4)
+                    # 4. Two-step smooth articulated pull/push along axis
                     traj_p1 = b._plan_pose(segment, mid, q, exclude=contact_excludes, contact_corridor=(con, mid), corridor_radius=0.14)
                     b._move_trajectory(segment, traj_p1)
                     traj_p2 = b._plan_pose(segment, end, q, exclude=contact_excludes, contact_corridor=(mid, end), corridor_radius=0.14)
                     b._move_trajectory(segment, traj_p2)
-                    # 5. Release handle and retract cleanly
+                    # 5. Release/open gripper and retract cleanly
                     b._drive_gripper(segment, 1.0)
                     try:
                         traj_ret = b._plan_pose(segment, ret, q, exclude=contact_excludes, contact_corridor=(end, ret), corridor_radius=0.14)
@@ -2127,10 +2235,35 @@ class LiberoBackend:
                     att['verification_reason'] = (ver.get('conditions') or [{}])[0].get('reason')
                     attempts.append(att)
                     if ver.get('status') == 'verified':
+                        extra_cav = {}
+                        if art_action == 'open':
+                            # Register public geometric virtual target for the newly opened drawer tray cavity
+                            # strictly behind the pulled handle along -outward_dir (zero simulator GT!).
+                            pdir = np.asarray(cand['pull_dir_xyz'], dtype=np.float64)
+                            disp = float((ver.get('conditions') or [{}])[0].get('displacement_3d_m') or (dist_m * 0.75))
+                            actual_pull = max(0.08, min(dist_m, disp))
+                            cav_center = con + pdir * max(0.015, actual_pull - 0.075)
+                            cav_center[2] = float(entry['position_xyz'][2])
+                            cav_entry = dict(
+                                position_xyz=[round(float(v), 4) for v in cav_center],
+                                bbox_min_xyz=[round(float(cav_center[0] - 0.075), 4), round(float(cav_center[1] - 0.075), 4), round(float(cav_center[2] - 0.030), 4)],
+                                bbox_max_xyz=[round(float(cav_center[0] + 0.075), 4), round(float(cav_center[1] + 0.075), 4), round(float(cav_center[2] + 0.030), 4)],
+                                extent_xyz=[0.15, 0.15, 0.06],
+                                score=1.0,
+                                camera='agentview',
+                                mask=None,
+                            )
+                            with b._obs_lock:
+                                b.objects['opened_drawer_cavity'] = cav_entry
+                            extra_cav = dict(
+                                opened_cavity_target='opened_drawer_cavity',
+                                opened_cavity_center_xyz=cav_entry['position_xyz'],
+                            )
                         return _finish('execute_articulated_transaction', dict(
                             status='verified', arm=a['arm'], target=target_name, parent_object=parent_name,
-                            selected_candidate=ckey, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'],
+                            action=art_action, selected_candidate=ckey, tilt_deg=cand['tilt_deg'], pull_dir_xyz=cand['pull_dir_xyz'],
                             attempts=attempts, verification=ver, tcp_xyz=snap_post.get('tcp_xyz'),
+                            **extra_cav,
                         ))
                     b.failed_grasp_keys.add(ckey)
                 except Halt:
@@ -2146,7 +2279,7 @@ class LiberoBackend:
 
             final_st = 'unknown' if (last_ver and last_ver.get('status') == 'unknown') else 'failed'
             return _finish('execute_articulated_transaction', dict(
-                status=final_st, arm=a['arm'], target=target_name, parent_object=parent_name,
+                status=final_st, arm=a['arm'], target=target_name, parent_object=parent_name, action=art_action,
                 reason='all_articulated_6dof_candidates_failed',
                 feasibility_feedback=attempts, verification=last_ver,
             ))

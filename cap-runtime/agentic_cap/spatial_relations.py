@@ -43,7 +43,7 @@ def compute_spatial_relations(objects_dict):
     objs = _canonical_objects(objects_dict)
     keys = sorted(objs.keys())
     if len(keys) < 1:
-        return dict(per_object={}, relations=[], between_relations=[])
+        return dict(per_object={}, relations=[], between_relations=[], same_class_ordering=[])
 
     geom = {}
     for k in keys:
@@ -51,7 +51,8 @@ def compute_spatial_relations(objects_dict):
         hi = np.asarray(objs[k]['bbox_max_xyz'], dtype=np.float64)
         center = (lo + hi) / 2.0
         radius = float(max(hi[0] - lo[0], hi[1] - lo[1]) / 2.0)
-        geom[k] = dict(lo=lo, hi=hi, center=center, radius=radius, cls=_base_class(k))
+        uv = objs[k].get('uv_center')
+        geom[k] = dict(lo=lo, hi=hi, center=center, radius=radius, cls=_base_class(k), uv=uv)
 
     per_object = {}
     pairwise = []
@@ -130,8 +131,62 @@ def compute_spatial_relations(objects_dict):
                 if perp <= 0.065:
                     between.append(f'{a} between ({x}, {y}) (offset={perp:.2f}m)')
 
+    # Same-class deterministic ordering (vertical layers: BOTTOM/MIDDLE/TOP & horizontal: LEFT/RIGHT)
+    # Computed strictly from public RGB-D 3D bboxes and overview image uv_center (zero simulator GT).
+    by_class = {}
+    for k in keys:
+        by_class.setdefault(geom[k]['cls'], []).append(k)
+
+    same_class_ordering = []
+    for cls_name, members in sorted(by_class.items()):
+        if len(members) < 2:
+            continue
+        zs = [float(geom[k]['center'][2]) for k in members]
+        xs = [float(geom[k]['center'][0]) for k in members]
+        ys = [float(geom[k]['center'][1]) for k in members]
+        z_span = max(zs) - min(zs)
+        xy_span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+
+        # 1. Vertical stack ordering (e.g. cabinet drawer handles: bottom / middle / top)
+        if z_span >= 0.045 and xy_span <= 0.25:
+            ordered_z = sorted(members, key=lambda k: float(geom[k]['center'][2]))
+            n = len(ordered_z)
+            if n == 2:
+                labels = ['BOTTOM', 'TOP']
+            elif n == 3:
+                labels = ['BOTTOM', 'MIDDLE', 'TOP']
+            else:
+                labels = ['BOTTOM'] + [f'LAYER_{i + 1}' for i in range(1, n - 1)] + ['TOP']
+            parts = []
+            for k, lbl in zip(ordered_z, labels):
+                per_object[k]['vertical_layer'] = lbl.lower()
+                parts.append(f"{k} is {lbl} (z={geom[k]['center'][2]:.3f}m)")
+            same_class_ordering.append(f"vertical_layers[{cls_name}]: " + " | ".join(parts))
+
+        # 2. Horizontal left-to-right ordering (camera u ascending = LEFT -> RIGHT; fallback to robot_base +Y -> -Y)
+        if xy_span >= 0.06:
+            has_uv = all(isinstance(geom[k].get('uv'), (list, tuple)) and len(geom[k]['uv']) >= 2 for k in members)
+            if has_uv:
+                ordered_lr = sorted(members, key=lambda k: float(geom[k]['uv'][0]))
+            else:
+                ordered_lr = sorted(members, key=lambda k: -float(geom[k]['center'][1]))
+            n = len(ordered_lr)
+            if n == 2:
+                lr_labels = ['LEFT', 'RIGHT']
+            elif n == 3:
+                lr_labels = ['LEFT', 'CENTER', 'RIGHT']
+            else:
+                lr_labels = ['LEFTMOST'] + [f'POS_{i + 1}' for i in range(1, n - 1)] + ['RIGHTMOST']
+            parts = []
+            for k, lbl in zip(ordered_lr, lr_labels):
+                per_object[k]['horizontal_order'] = lbl.lower()
+                uv_txt = f"u={int(round(geom[k]['uv'][0]))}px, " if has_uv else ""
+                parts.append(f"{k} is {lbl} ({uv_txt}x={geom[k]['center'][0]:.2f}m, y={geom[k]['center'][1]:+.2f}m)")
+            same_class_ordering.append(f"horizontal_lr[{cls_name}]: " + " | ".join(parts))
+
     return dict(
         per_object=per_object,
         relations=pairwise[:16],
         between_relations=between[:8],
+        same_class_ordering=same_class_ordering[:10],
     )
