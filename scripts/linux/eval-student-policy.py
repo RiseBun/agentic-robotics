@@ -51,6 +51,7 @@ def main():
     ap.add_argument('--ckpt', required=True, help='Trained student checkpoint (.pt)')
     ap.add_argument('--suite', default='libero_spatial')
     ap.add_argument('--task-id', type=int, default=0)
+    ap.add_argument('--v2s-scene', default=None, help='Optional Video2Sim scene_spec.json path')
     ap.add_argument('--seeds', default='1,2,3,4,5,6,7,8,9,10')
     ap.add_argument('--train-seeds', default='', help='Optional comma-separated training seeds for seen/unseen split')
     ap.add_argument('--max-steps', type=int, default=420)
@@ -81,8 +82,17 @@ def main():
 
     seeds = [int(s.strip()) for s in args.seeds.split(',') if s.strip()]
     train_seed_set = set(int(s.strip()) for s in args.train_seeds.split(',') if s.strip())
-    ad = LiberoAdapter(camera_height=240, camera_width=320, horizon=args.max_steps + 50, init_mode='saved')
-    task_ref = f'{args.suite}:{args.task_id}'
+    if args.v2s_scene:
+        repo_root = Path(__file__).resolve().parents[2]
+        cap_rt = str(repo_root / 'cap-runtime')
+        if cap_rt not in sys.path:
+            sys.path.insert(0, cap_rt)
+        from agentic_cap.video2sim_env import make_video2sim_adapter
+        ad = make_video2sim_adapter(args.v2s_scene, camera_height=240, camera_width=320, horizon=args.max_steps + 50)
+        task_ref = f'video2sim:{Path(args.v2s_scene).parent.name}'
+    else:
+        ad = LiberoAdapter(camera_height=240, camera_width=320, horizon=args.max_steps + 50, init_mode='saved')
+        task_ref = f'{args.suite}:{args.task_id}'
 
     rows = []
     phase_counts = {}

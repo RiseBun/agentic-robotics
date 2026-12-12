@@ -682,8 +682,17 @@ class LiberoBackend:
         self.preferred_grasp_rim = payload.get('preferred_grasp_rim') or os.environ.get('LIBERO_GRASP_RIM') or None
         task_ref = f'{suite}:{task_id}'
 
+        v2s_scene = payload.get('video2sim_scene') or os.environ.get('LIBERO_V2S_SCENE') or None
         if self._adapter_factory is not None:
             self.adapter = self._adapter_factory(suite=suite, task_id=task_id, init_mode=init_mode)
+        elif suite == 'video2sim' or v2s_scene:
+            from .video2sim_env import make_video2sim_adapter
+            self.adapter = make_video2sim_adapter(
+                v2s_scene,
+                camera_height=int(payload.get('camera_height', os.environ.get('LIBERO_CAM_HEIGHT', '480'))),
+                camera_width=int(payload.get('camera_width', os.environ.get('LIBERO_CAM_WIDTH', '640'))),
+                horizon=20000,
+            )
         else:
             self._ensure_libero_config()
             from cap_harness.libero.adapter import LiberoAdapter

@@ -28,6 +28,7 @@ function parseArgs(argv) {
     maxDecisions: 28,
     recordDataset: false,
     graspRim: null,
+    v2sScene: null,
     cameraWidth: 640,
     cameraHeight: 480,
     vllmUrl: "http://127.0.0.1:8000/v1/chat/completions",
@@ -49,6 +50,7 @@ function parseArgs(argv) {
     else if (k === "--max-decisions" && v) { args.maxDecisions = Number(v); i++; }
     else if (k === "--record-dataset") { args.recordDataset = true; }
     else if (k === "--grasp-rim" && v) { args.graspRim = v.trim(); i++; }
+    else if (k === "--v2s-scene" && v) { args.v2sScene = path.isAbsolute(v) ? v : path.join(repoRoot, v); args.suite = "video2sim"; args.tasks = [0]; i++; }
     else if (k === "--cam-res" && v && v.includes("x")) {
       const [w, h] = v.split("x").map((x) => Number(x.trim()));
       args.cameraWidth = w;
@@ -687,6 +689,7 @@ s.serve_forever()`;
       LIBERO_CAM_WIDTH: String(args.cameraWidth),
       LIBERO_CAM_HEIGHT: String(args.cameraHeight),
       ...(args.graspRim ? { LIBERO_GRASP_RIM: args.graspRim } : {}),
+      ...(args.v2sScene ? { LIBERO_V2S_SCENE: args.v2sScene } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
