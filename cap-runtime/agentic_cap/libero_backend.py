@@ -80,7 +80,21 @@ TRANSACTIONAL_PRIMITIVE_SPECS = {
         ensures=[],
         effects=[],
     ),
+    'execute_learned_skill': dict(
+        family='transactional_macro',
+        kind='primitive',
+        description='Fast 20Hz System-1 neural motor skill (ACT / Diffusion) from SkillLibrary with non-privileged 3-valued public verification gate & safe clear-view retract for instant Slow-Brain S2 fallback on failure/OOD.',
+        required_capabilities=['single_arm', 'end_effector', 'rgbd_perception'],
+        parameters=['arm', 'skill_id'],
+        optional_parameters=['max_steps'],
+        requires=[],
+        ensures=[],
+        effects=[],
+    ),
 }
+
+_SKILL_LIB_CACHE = {}
+
 
 
 def validate_libero_skill_call(profile, name, arguments):
@@ -100,6 +114,15 @@ def validate_libero_skill_call(profile, name, arguments):
         arms = (profile or default_libero_panda_profile()).get('arms') or ['primary']
         if args['arm'] not in arms:
             raise ValueError(f'Unknown arm {args["arm"]!r}')
+        if name == 'execute_learned_skill':
+            if not isinstance(args['skill_id'], str) or not 1 <= len(args['skill_id'].strip()) <= 128:
+                raise ValueError('execute_learned_skill.skill_id must be a non-empty string')
+            args['skill_id'] = args['skill_id'].strip()
+            if 'max_steps' in args:
+                ms = args['max_steps']
+                if not isinstance(ms, int) or isinstance(ms, bool) or not 40 <= ms <= 800:
+                    raise ValueError('execute_learned_skill.max_steps must be an int in 40..800')
+            return name, args
         if not isinstance(args['target'], str) or not 1 <= len(args['target'].strip()) <= 128:
             raise ValueError(f'{name}.target must be a non-empty string')
         args['target'] = args['target'].strip()
@@ -649,6 +672,8 @@ class LiberoBackend:
         self.record_dataset = False
         self.dataset_img_size = 128
         self.preferred_grasp_rim = None
+        self.skill_library = None
+        self.attempted_learned_skills = []
         self._traj_buf = []
         self._last_rec_q = None
         self._last_rec_grip = None
@@ -680,6 +705,13 @@ class LiberoBackend:
         self.record_dataset = bool(payload.get('record_dataset', os.environ.get('LIBERO_RECORD_DATASET', '0') == '1'))
         self.dataset_img_size = int(payload.get('dataset_img_size', os.environ.get('LIBERO_DATASET_IMG_SIZE', '128')))
         self.preferred_grasp_rim = payload.get('preferred_grasp_rim') or os.environ.get('LIBERO_GRASP_RIM') or None
+        skill_lib_path = payload.get('skill_library') or os.environ.get('LIBERO_SKILL_LIBRARY') or None
+        if skill_lib_path:
+            from .skill_library import SkillLibrary
+            key = str(Path(skill_lib_path).resolve())
+            if key not in _SKILL_LIB_CACHE:
+                _SKILL_LIB_CACHE[key] = SkillLibrary(key)
+            self.skill_library = _SKILL_LIB_CACHE[key]
         task_ref = f'{suite}:{task_id}'
 
         v2s_scene = payload.get('video2sim_scene') or os.environ.get('LIBERO_V2S_SCENE') or None
@@ -876,6 +908,11 @@ class LiberoBackend:
             localized_objects=loc_summary,
             spatial_relations=compute_spatial_relations(loc_summary),
             last_goal_verification=last_ver,
+            available_learned_skills=(
+                self.skill_library.match(self.task_meta.get('language', ''), suite=self.task_meta.get('suite'))
+                if self.skill_library is not None else []
+            ),
+            attempted_learned_skills=list(self.attempted_learned_skills),
         )
 
     def _private_score(self):
@@ -2220,6 +2257,274 @@ class LiberoBackend:
                 verification=ver,
             ))
 
+        def prim_execute_learned_skill(arm, skill_id, max_steps=None):
+            a = _guard('execute_learned_skill', {k: v for k, v in dict(arm=arm, skill_id=skill_id, max_steps=max_steps).items() if v is not None})
+            sid = a['skill_id']
+            if b.skill_library is None or b.skill_library.get(sid) is None:
+                return _finish('execute_learned_skill', dict(
+                    status='failed', arm=a['arm'], skill_id=sid, fast_skill_verified=False,
+                    reason='skill_not_found',
+                    advice='Skill not found in SkillLibrary. Use slow-brain S1 primitives instead.',
+                ))
+
+            sk = b.skill_library.get(sid)
+            if sid not in b.attempted_learned_skills:
+                b.attempted_learned_skills.append(sid)
+
+            # 1. Record pre-skill public 3D baselines for target_query (strictly non-privileged SAM3!)
+            target_q = sk.get('target_query') or 'black bowl'
+            dest_q = sk.get('dest_query') or 'plate'
+            goal_pred = sk.get('goal_predicate') or 'on'
+            pre_positions = []
+            try:
+                _, _, pre_t_insts = b._segment_instances(target_q, 'overview')
+                pre_positions = [np.asarray(it['position_xyz'], dtype=np.float64) for it in pre_t_insts]
+            except Exception:
+                pre_positions = []
+
+            # 2. Load cached 20Hz neural motor policy (ACT / Diffusion)
+            import torch
+            model, ckpt, device = b.skill_library.load_policy(sid)
+            horizon = int(ckpt['horizon'])
+            state_mean = ckpt['state_mean'].astype(np.float32)
+            state_std = ckpt['state_std'].astype(np.float32)
+            act_min = ckpt['act_min'].astype(np.float32)
+            act_span = ckpt['act_span'].astype(np.float32)
+            img_sz = int(sk.get('img_size', 128))
+            use_te = bool(sk.get('temporal_ensemble', ckpt.get('arch') == 'act'))
+            ens_k = float(sk.get('ensemble_k', 0.05))
+            exec_h = int(sk.get('exec_horizon', 8))
+            step_budget = int(a.get('max_steps') or sk.get('max_steps') or 420)
+
+            t0 = time.time()
+            min_z = 9.0
+            ever_closed = False
+            lifted_after_close = False
+            ever_reopened = False
+            steps_since_reopen = 0
+            consec_stall = 0
+            total_stalled = 0
+            prev_tcp = None
+            close_xy = None
+            release_xy = None
+            chunk = None
+            chunk_idx = 0
+            history_chunks = []
+            steps_executed = 0
+            early_stop_reason = 'max_steps'
+
+            try:
+                for step_i in range(step_budget):
+                    e.checkpoint(segment)
+                    with b._obs_lock:
+                        obs = b.latest_obs
+                    st = obs.robot_state
+                    qpos = np.asarray(st.joint_positions['primary'], dtype=np.float32)
+                    grip = float(st.gripper_positions['primary'])
+                    tcp = np.asarray(st.end_effector_poses['primary'].position, dtype=np.float32)
+                    min_z = min(min_z, float(tcp[2]))
+                    if prev_tcp is not None:
+                        if float(np.linalg.norm(tcp - prev_tcp)) < 0.0008:
+                            consec_stall += 1
+                            total_stalled += 1
+                        else:
+                            consec_stall = 0
+                    prev_tcp = tcp.copy()
+
+                    # Early OOD/stall abort so Slow Brain takes over fast instead of wasting 420 steps!
+                    if not ever_reopened and consec_stall >= 70 and step_i >= 90:
+                        early_stop_reason = 'early_stall_abort'
+                        break
+
+                    if use_te:
+                        ov = np.asarray(Image.fromarray(obs.cameras['agentview'].rgb).resize((img_sz, img_sz), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                        wr = np.asarray(Image.fromarray(obs.cameras['robot0_eye_in_hand'].rgb).resize((img_sz, img_sz), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                        s_vec = np.concatenate([qpos, [grip], tcp]).astype(np.float32)
+                        s_norm = (s_vec - state_mean) / state_std
+                        with torch.no_grad():
+                            pred_norm = model.predict_chunk(
+                                torch.from_numpy(ov).permute(2, 0, 1).unsqueeze(0).to(device),
+                                torch.from_numpy(wr).permute(2, 0, 1).unsqueeze(0).to(device),
+                                torch.from_numpy(s_norm).unsqueeze(0).to(device),
+                            )[0].cpu().numpy()
+                        pred_ch = (pred_norm + 1.0) * 0.5 * act_span + act_min
+                        history_chunks.append((step_i, pred_ch))
+                        history_chunks = [(s0, ch) for (s0, ch) in history_chunks if step_i - s0 < horizon]
+                        preds = np.stack([ch[step_i - s0] for (s0, ch) in history_chunks], axis=0)
+                        ages = np.asarray([step_i - s0 for (s0, _) in history_chunks], dtype=np.float32)
+                        w = np.exp(-ens_k * ages)
+                        w = w / w.sum()
+                        act = (preds * w[:, None]).sum(axis=0)
+                    else:
+                        if chunk is None or chunk_idx >= exec_h:
+                            ov = np.asarray(Image.fromarray(obs.cameras['agentview'].rgb).resize((img_sz, img_sz), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                            wr = np.asarray(Image.fromarray(obs.cameras['robot0_eye_in_hand'].rgb).resize((img_sz, img_sz), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+                            s_vec = np.concatenate([qpos, [grip], tcp]).astype(np.float32)
+                            s_norm = (s_vec - state_mean) / state_std
+                            with torch.no_grad():
+                                pred_norm = model.predict_chunk(
+                                    torch.from_numpy(ov).permute(2, 0, 1).unsqueeze(0).to(device),
+                                    torch.from_numpy(wr).permute(2, 0, 1).unsqueeze(0).to(device),
+                                    torch.from_numpy(s_norm).unsqueeze(0).to(device),
+                                )[0].cpu().numpy()
+                            chunk = (pred_norm + 1.0) * 0.5 * act_span + act_min
+                            chunk_idx = 0
+                        act = chunk[chunk_idx]
+                        chunk_idx += 1
+
+                    q_tgt = act[:7].astype(np.float64)
+                    g_cmd = 1.0 if float(act[7]) > 0.5 else 0.0
+
+                    if g_cmd < 0.5 and not ever_closed:
+                        ever_closed = True
+                        close_xy = [round(float(tcp[0]), 3), round(float(tcp[1]), 3)]
+                    if ever_closed and float(tcp[2]) > (min_z + 0.065):
+                        lifted_after_close = True
+                    if lifted_after_close and g_cmd > 0.5 and not ever_reopened:
+                        ever_reopened = True
+                        release_xy = [round(float(tcp[0]), 3), round(float(tcp[1]), 3)]
+
+                    with e.cv:
+                        e.checkpoint(segment)
+                        e.target = q_tgt.tolist()
+                        e.gripper = float(g_cmd)
+                        e.motion = True
+                        cur_tick = b.tick
+                        while b.tick <= cur_tick:
+                            e.checkpoint(segment)
+                            e.cv.wait(0.02)
+                    steps_executed = step_i + 1
+
+                    if ever_reopened:
+                        steps_since_reopen += 1
+                        if steps_since_reopen >= 18:
+                            early_stop_reason = 'released_and_settled'
+                            break
+            finally:
+                with e.cv:
+                    e.motion = False
+                    b.last_action_tick = b.tick
+                    b.last_goal_verification = None
+                    st_tick = b.tick
+                    while b.tick < st_tick + 3:
+                        try:
+                            e.checkpoint(segment)
+                        except Exception:
+                            break
+                        e.cv.wait(0.03)
+
+            # 3. Ensure gripper is open (if failed mid-hold) and arm retreats clear of camera view
+            if not ever_reopened:
+                try:
+                    b._drive_gripper(segment, 1.0)
+                except Exception:
+                    pass
+            try:
+                with b._obs_lock:
+                    cur_pose = b.latest_obs.robot_state.end_effector_poses['primary']
+                cur_xyz = np.asarray(cur_pose.position, dtype=np.float64)
+                if cur_xyz[2] < 0.24:
+                    ret_xyz = np.array([min(0.55, max(0.38, cur_xyz[0] - 0.06)), cur_xyz[1], max(0.26, cur_xyz[2] + 0.14)], dtype=np.float64)
+                    traj = b._plan_pose(segment, ret_xyz, [0.0, 1.0, 0.0, 0.0])
+                    b._move_trajectory(segment, traj)
+            except Exception:
+                pass
+
+            # 4. Mandatory Non-Privileged 3-Valued Public Verification Gate (ZERO GT leakage!)
+            b.held_hint = None
+            verified_ok = False
+            verified_target = None
+            verified_dest = None
+            ver_result = {'status': 'failed', 'reason': 'no_public_match'}
+            try:
+                _, _, post_t_insts = b._segment_instances(target_q, 'overview')
+                _, _, post_d_insts = b._segment_instances(dest_q, 'overview')
+                # Assign standard '<query>#<idx>' keys and register into b.objects so b.verify() resolves them!
+                t_pairs = [(f'{target_q}#{i}', it) for i, it in enumerate(post_t_insts)]
+                d_pairs = [(f'{dest_q}#{i}', it) for i, it in enumerate(post_d_insts)]
+                with b._obs_lock:
+                    for k_id, it in t_pairs + d_pairs:
+                        b.objects[k_id] = it
+                        b.baselines.setdefault(k_id, list(it['position_xyz']))
+                    if post_t_insts:
+                        b.objects[target_q] = post_t_insts[0]
+                        b.baselines.setdefault(target_q, list(post_t_insts[0]['position_xyz']))
+                    if post_d_insts:
+                        b.objects[dest_q] = post_d_insts[0]
+                        b.baselines.setdefault(dest_q, list(post_d_insts[0]['position_xyz']))
+                snap_post = e.observe()
+                # Check top-confidence destination(s) first (avoid low-score SAM3 bowl-as-plate false positives)
+                cand_dests = [(k_id, d) for k_id, d in d_pairs if float(d.get('score', 0.0)) >= 0.40] or d_pairs[:1]
+                for d_key, d_it in cand_dests:
+                    d_pos = np.asarray(d_it['position_xyz'], dtype=np.float64)
+                    for t_key, t_it in t_pairs:
+                        t_pos = np.asarray(t_it['position_xyz'], dtype=np.float64)
+                        # Skip duplicate mask of the same surface (dz ~ 0) or unmoved bowls
+                        if float(np.linalg.norm(t_pos[:2] - d_pos[:2])) > 0.095:
+                            continue
+                        moved_ok = (not pre_positions) or min(float(np.linalg.norm(t_pos[:2] - p[:2])) for p in pre_positions) > 0.07
+                        if not moved_ok:
+                            continue
+                        ver = b.verify({'all': [{'predicate': goal_pred, 'object': t_key, 'support': d_key}, {'predicate': 'empty_gripper'}]}, snap_post)
+                        if ver.get('status') == 'verified':
+                            verified_ok = True
+                            verified_target = t_key
+                            verified_dest = d_key
+                            ver_result = ver
+                            break
+                    if verified_ok:
+                        break
+            except Exception as exc:
+                ver_result = {'status': 'unknown', 'error': str(exc)}
+
+            wall_s = round(time.time() - t0, 2)
+            if verified_ok:
+                failure_phase = 'success'
+            elif not ever_closed:
+                failure_phase = 'approached_without_closing_gripper'
+            elif not lifted_after_close:
+                failure_phase = 'missed_grasp_or_stalled_low'
+            elif not ever_reopened:
+                failure_phase = 'carried_without_releasing'
+            else:
+                failure_phase = 'released_off_target_or_dropped'
+
+            b.skill_library.record_runtime_outcome(
+                sid,
+                verified_ok=verified_ok,
+                wall_sec=wall_s,
+                steps=steps_executed,
+                failure_phase=failure_phase,
+                suite=str(b.task_meta.get('suite', '')),
+                task_ref=str(b.task_meta.get('task_ref', '')),
+                seed=int(b.task_meta.get('seed', -1)),
+                proprio_diag=dict(
+                    early_stop_reason=early_stop_reason,
+                    total_stalled=total_stalled,
+                    close_xy=close_xy,
+                    release_xy=release_xy,
+                ),
+            )
+
+            return _finish('execute_learned_skill', dict(
+                status='verified' if verified_ok else 'failed',
+                arm=a['arm'],
+                skill_id=sid,
+                fast_skill_verified=verified_ok,
+                verified_target=verified_target,
+                verified_dest=verified_dest,
+                steps_executed=steps_executed,
+                wall_sec=wall_s,
+                early_stop_reason=early_stop_reason,
+                failure_phase=failure_phase,
+                verification=ver_result,
+                advice=(
+                    'Fast learned skill passed public 3-valued goal verification! Inspect overview image to confirm the requested object is on the destination, then call finish.'
+                    if verified_ok else
+                    f'Fast learned skill FAILED public verification ({failure_phase}, {early_stop_reason}). Do NOT retry execute_learned_skill; immediately switch to Slow-Brain S2 recovery using localize_3d + execute_grasp_transaction + execute_place_transaction!'
+                ),
+            ))
+
         return dict(
             localize_3d=prim_localize_3d,
             propose_contact=prim_propose_contact,
@@ -2234,6 +2539,7 @@ class LiberoBackend:
             execute_place_transaction=prim_execute_place_transaction,
             execute_articulated_transaction=prim_execute_articulated_transaction,
             execute_push_transaction=prim_execute_push_transaction,
+            execute_learned_skill=prim_execute_learned_skill,
         )
 
     def close(self):

@@ -29,6 +29,7 @@ function parseArgs(argv) {
     recordDataset: false,
     graspRim: null,
     v2sScene: null,
+    skillLibrary: null,
     cameraWidth: 640,
     cameraHeight: 480,
     vllmUrl: "http://127.0.0.1:8000/v1/chat/completions",
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     else if (k === "--record-dataset") { args.recordDataset = true; }
     else if (k === "--grasp-rim" && v) { args.graspRim = v.trim(); i++; }
     else if (k === "--v2s-scene" && v) { args.v2sScene = path.isAbsolute(v) ? v : path.join(repoRoot, v); args.suite = "video2sim"; args.tasks = [0]; i++; }
+    else if (k === "--skill-library" && v) { args.skillLibrary = path.isAbsolute(v) ? v : path.join(repoRoot, v); i++; }
     else if (k === "--cam-res" && v && v.includes("x")) {
       const [w, h] = v.split("x").map((x) => Number(x.trim()));
       args.cameraWidth = w;
@@ -63,9 +65,17 @@ function parseArgs(argv) {
 }
 
 function buildSystemPrompt(mode) {
-  if (mode === "verified_v3") {
+  if (mode === "verified_v3" || mode === "dual_system") {
     return `You are the high-level Robot-Use Agent (RUA v3: Contracted Self-Healing Architecture) controlling a single-arm Franka Panda robot in robot_base coordinates (meters, quaternion wxyz).
 You MUST solve the task using ONLY the registered primitives below. Never invent coordinates without first calling localize_3d.
+${mode === "dual_system" ? `
+[DUAL-SYSTEM FAST-SLOW ORCHESTRATION 鈥?CRITICAL!]
+0. execute_learned_skill: {"arm": "primary", "skill_id": string, "max_steps"?: 40..800}
+   - Fast 20Hz distilled neural motor skill (~12s) with built-in non-privileged 3-valued public verification.
+   - ROUTING RULE: On Step 1, check "available_learned_skills" in the observation. If a skill matches the current task and is NOT in "attempted_learned_skills", call execute_learned_skill(arm="primary", skill_id="<skill_id>") FIRST!
+   - If execute_learned_skill returns status="verified" (fast_skill_verified=true), verify visually from the overview image that the requested object is on the destination, then call finish IMMEDIATELY!
+   - If execute_learned_skill returns status="failed" (fast_skill_verified=false, e.g. OOD object swap or missed grasp), NEVER retry execute_learned_skill 鈥?IMMEDIATELY switch to Slow-Brain Recovery: call localize_3d on target/landmarks/destination and solve via execute_grasp_transaction + execute_place_transaction!
+` : ""}
 
 Registered Primitives:
 [Perception & Grounding]
@@ -338,7 +348,10 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
   let lastHadRepeatQuery = false;
   let targetObjAlias = null; // e.g. "black bowl#1" or "red bottle#0" once the agent chooses an instance
   let destObjAlias = null;   // e.g. "plate#0" or "basket#0" once the agent places onto/into it
-  let movedObjAlias = null;  // e.g. "drawer handle#2" or "plate#0" for articulated/push tasks
+  let movedObjAlias = null;
+  let fastSkillAttempted = false;
+  let fastSkillVerified = false;
+  let fastSkillWallSec = 0;  // e.g. "drawer handle#2" or "plate#0" for articulated/push tasks
 
   // Compact sliding history of text turns (images only attached on latest user message to save tokens!)
   const history = [];
@@ -353,8 +366,8 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
 
     const overviewUrl = obs.image_ref ? await fetchImageDataUrl(baseUrl, token, epId, obs.image_ref) : null;
     const somUrl = lastSomRef ? await fetchImageDataUrl(baseUrl, token, epId, lastSomRef) : null;
-    const cropUrl = (args.mode === "verified_v3" && lastCropRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastCropRef) : null;
-    const wristUrl = (args.mode === "verified_v3" && lastWristRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastWristRef) : null;
+    const cropUrl = ((args.mode === "verified_v3" || args.mode === "dual_system") && lastCropRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastCropRef) : null;
+    const wristUrl = ((args.mode === "verified_v3" || args.mode === "dual_system") && lastWristRef) ? await fetchImageDataUrl(baseUrl, token, epId, lastWristRef) : null;
 
     const stateSummary = {
       step,
@@ -365,12 +378,18 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       gripper_normalized: Number((obs.gripper_normalized ?? 0).toFixed(4)),
       last_gripper_command: obs.last_gripper_command,
       localized_objects: obs.localized_objects || {},
-      ...(args.mode === "verified_v3"
+      ...((args.mode === "verified_v3" || args.mode === "dual_system")
         ? {
             spatial_relations: {
               relations: obs.spatial_relations?.relations || [],
               between_relations: obs.spatial_relations?.between_relations || [],
             },
+          }
+        : {}),
+      ...(args.mode === "dual_system"
+        ? {
+            available_learned_skills: obs.available_learned_skills || [],
+            attempted_learned_skills: obs.attempted_learned_skills || [],
           }
         : {}),
     };
@@ -520,7 +539,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       history.push({ role: "user", content: `Primitive verify_state is not available in baseline mode. Choose an action/perception primitive or finish.` });
       continue;
     }
-    if (prim.name === "localize_3d" && args.mode === "verified_v3") {
+    if (prim.name === "localize_3d" && (args.mode === "verified_v3" || args.mode === "dual_system")) {
       const qKey = `${String(prim.arguments?.query || "").trim().toLowerCase()}|${prim.arguments?.camera || "overview"}`;
       if (failedQueries.has(qKey)) {
         lastHadRepeatQuery = true;
@@ -572,7 +591,18 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
       if (["verify_state", "execute_grasp_transaction", "execute_place_transaction", "execute_articulated_transaction", "execute_push_transaction"].includes(prim.name) && pres.status && pres.status !== "verified") {
         verifyStateFails += 1;
       }
-      if (prim.name === "localize_3d") {
+      if (prim.name === "execute_learned_skill") {
+        fastSkillAttempted = true;
+        fastSkillWallSec += Number(pres.wall_sec || 0);
+        if (pres.fast_skill_verified) {
+          fastSkillVerified = true;
+          if (pres.verified_target) targetObjAlias = pres.verified_target;
+          if (pres.verified_dest) destObjAlias = pres.verified_dest;
+        }
+        lastSomRef = null;
+        lastCropRef = null;
+        lastWristRef = null;
+      } else if (prim.name === "localize_3d") {
         if (pres.status !== "verified") {
           const qKey = `${String(prim.arguments?.query || "").trim().toLowerCase()}|${prim.arguments?.camera || "overview"}`;
           failedQueries.add(qKey);
@@ -598,7 +628,7 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
         elapsedMs: llm.elapsedMs,
       });
       const histRes =
-        args.mode === "verified_v3" && prim.name === "localize_3d" && pres.spatial_relations
+        (args.mode === "verified_v3" || args.mode === "dual_system") && prim.name === "localize_3d" && pres.spatial_relations
           ? {
               ...pres,
               spatial_relations: {
@@ -650,6 +680,10 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     jsonParseErrors,
     recoveredAfterVerifyFail: (verifyRejections > 0 || verifyStateFails > 0) && offlineSuccess,
     recoveredAfterReject: verifyRejections > 0 && offlineSuccess,
+    fastSkillAttempted,
+    fastSkillVerified,
+    slowBrainRescue: fastSkillAttempted && !fastSkillVerified && offlineSuccess,
+    fastSkillWallSec: Number(fastSkillWallSec.toFixed(2)),
     decisions,
     wallSec,
     avgLlmSec: decisions ? Number((totalLlmMs / decisions / 1000).toFixed(2)) : 0,
@@ -690,6 +724,7 @@ s.serve_forever()`;
       LIBERO_CAM_HEIGHT: String(args.cameraHeight),
       ...(args.graspRim ? { LIBERO_GRASP_RIM: args.graspRim } : {}),
       ...(args.v2sScene ? { LIBERO_V2S_SCENE: args.v2sScene } : {}),
+      ...(args.skillLibrary ? { LIBERO_SKILL_LIBRARY: args.skillLibrary } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -746,6 +781,9 @@ s.serve_forever()`;
       totalVerifyStateFails,
       totalJsonParseErrors,
       recoveredAfterVerifyFailCount: recovered,
+      fastSkillAttemptedCount: results.filter((r) => r.fastSkillAttempted).length,
+      fastSkillVerifiedCount: results.filter((r) => r.fastSkillVerified).length,
+      slowBrainRescueCount: results.filter((r) => r.slowBrainRescue).length,
       avgDecisions: n ? Number((results.reduce((s, r) => s + r.decisions, 0) / n).toFixed(2)) : 0,
       avgWallSec: n ? Number((results.reduce((s, r) => s + r.wallSec, 0) / n).toFixed(2)) : 0,
       avgLlmSec: n ? Number((results.reduce((s, r) => s + r.avgLlmSec, 0) / n).toFixed(2)) : 0,

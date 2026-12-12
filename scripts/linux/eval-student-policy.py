@@ -172,7 +172,7 @@ def main():
             if g_cmd < 0.5 and not ever_closed:
                 ever_closed = True
                 closed_tcp_xy = [round(float(tcp[0]), 3), round(float(tcp[1]), 3)]
-            if ever_closed and float(tcp[2]) > 0.14:
+            if ever_closed and float(tcp[2]) > (min_z + 0.07):
                 lifted_after_close = True
             if lifted_after_close and g_cmd > 0.5 and not ever_reopened:
                 ever_reopened = True
