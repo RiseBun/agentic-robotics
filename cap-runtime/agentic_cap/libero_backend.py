@@ -651,6 +651,9 @@ class LiberoEpisode(Episode):
             return result
 
 
+from . import rua_geometry
+
+
 class LiberoBackend:
     """Sole-owner LIBERO physics backend connected to live SAM3, GraspNet, and cuRobo HTTP providers."""
 
@@ -678,6 +681,10 @@ class LiberoBackend:
         self.active_grasp_offset_xy = [0.0, 0.0]
         self.active_grasp_quat_wxyz = [0.0, 1.0, 0.0, 0.0]
         self.failed_grasp_keys = set()
+        self.rua_level = {"r1": 1, "r2": 2, "r3": 3}.get(os.environ.get("RUA_TRIAL"), 0)
+        self.retired_contacts = []
+        self.last_release = None
+        self.grasp_depth = None
         self.container_placements = {}
         self.last_goal_verification = None
         self.record_dataset = False
@@ -1024,6 +1031,8 @@ class LiberoBackend:
             geom = _measure_mask_geometry(cam, mask)
             if geom.get('status') != 'available':
                 continue
+            if self.rua_level:
+                geom['axis_quat'] = rua_geometry.footprint(_project_cam(cam, mask)[1])
             geom['score'] = round(float(s.score), 4)
             geom['camera'] = cam_key
             geom['mask'] = mask
@@ -1215,6 +1224,11 @@ class LiberoBackend:
                         and abs(float(i['position_xyz'][2]) - float(prior_xyz[2])) < 0.035
                         for i in fresh_insts
                     )
+                    if self.rua_level >= 2 and not still_there:
+                        reason = rua_geometry.unresolved_hold(grip_norm, prior_xyz, fresh_insts, tcp)
+                        if reason:
+                            results.append(dict(condition=cond, status='unknown', reason=reason))
+                            continue
                     if not still_there:
                         results.append(dict(condition=cond, status='verified', reason='visual_lift_cleared_pre_grasp_spot',
                                             gripper_normalized=grip_norm, tcp_z=tcp[2]))
@@ -1245,6 +1259,11 @@ class LiberoBackend:
                         cached_sup = self.objects.get(sup) or self.objects.get(_base_query(sup))
                     if cached_sup is not None:
                         sup_insts = [cached_sup]
+                if self.rua_level >= 2 and pred == 'inside' and not obj_insts and sup_insts:
+                    try:
+                        _, _, obj_insts = self._segment_instances(_base_query(obj), 'wrist')
+                    except (ValueError, RuntimeError):
+                        obj_insts = []
                 if not obj_insts or not sup_insts:
                     results.append(dict(condition=cond, status='unknown', reason='fresh_segmentation_unavailable',
                                         object_detections=len(obj_insts), support_detections=len(sup_insts)))
@@ -1276,6 +1295,15 @@ class LiberoBackend:
                         xy_d = float(np.linalg.norm(oc[:2] - sup_center[:2]))
                         if xy_d < best_dist:
                             best_dist = xy_d
+                        if self.rua_level >= 2:
+                            # A partially visible object must not certify its own support.
+                            if np.linalg.norm(oc - sup_center) < .012 and np.linalg.norm((ohi-olo)-(sup_hi-sup_lo)) < .022:
+                                continue
+                            if pred == 'inside' and (np.any(oc[:2] < sup_lo[:2]) or np.any(oc[:2] > sup_hi[:2])
+                                                    or ohi[2] > sup_hi[2]+.012):
+                                continue
+                            if pred == 'on' and xy_d > max(.028, sup_radius * .60):
+                                continue
                         if pred == 'inside':
                             in_xy = bool(
                                 (sup_lo[0] - 0.035 <= oc[0] <= sup_hi[0] + 0.035)
@@ -1447,7 +1475,8 @@ class LiberoBackend:
         app_z = float(min(0.56, hi[2] + 0.12))
         lift_z = float(min(0.58, hi[2] + 0.14))
 
-        if min(ex, ey) > 0.072:
+        axis_q = entry.get('axis_quat') if self.rua_level and ez < 0.045 else None
+        if min(ex, ey) > 0.072 and axis_q is None:
             rim_z = float(max(lo[2] + 0.015, hi[2] - 0.015))
             rim_specs = [
                 ([center[0], hi[1] - 0.010, rim_z], [0.0, 1.0, 0.0, 0.0], 'rim_plus_y'),
@@ -1485,6 +1514,11 @@ class LiberoBackend:
                 ori_pair = (([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'), ([0.0, 1.0, 0.0, 0.0], 'centroid_y'))
             else:
                 ori_pair = (([0.0, 1.0, 0.0, 0.0], 'centroid_y'), ([0.0, 0.707107, 0.707107, 0.0], 'centroid_x'))
+            if self.rua_level:
+                gz = rua_geometry.depth(lo[2], hi[2])
+                if axis_q is not None:
+                    ori_pair = ((axis_q, 'oriented_narrow'),) + tuple(
+                        (q, tag) for q, tag in ori_pair if abs(np.dot(q, axis_q)) < .997)
             for idx, (q, tag) in enumerate(ori_pair):
                 candidates.append(dict(
                     candidate_key=f'{target}:{tag}',
@@ -1960,6 +1994,15 @@ class LiberoBackend:
                     status='unknown', arm=a['arm'], target=target_name,
                     reason='target_not_localized', attempts=[],
                 ))
+            if b.rua_level >= 2 and b.last_release and b.last_release['object'] == target_name:
+                # Don't execute stale pre-release coordinates behind an occlusion.
+                _, _, observed = b._segment_instances(_base_query(target_name), 'overview')
+                if len(observed) != 1:
+                    return _finish('execute_grasp_transaction', dict(status='unknown',
+                        reason='released_instance_needs_relocalization', target=target_name, attempts=[]))
+                entry = observed[0]
+                with b._obs_lock:
+                    b.objects[target_name] = entry
             all_cands = b._build_grasp_candidates(target_name, entry, max_candidates=6)
             if not all_cands:
                 return _finish('execute_grasp_transaction', dict(
@@ -1968,7 +2011,13 @@ class LiberoBackend:
                 ))
             # Feasibility Tabu Cache pruning: skip previously failed candidate keys for this target
             filtered = [c for c in all_cands if c.get('candidate_key') not in b.failed_grasp_keys]
-            if not filtered:
+            if b.rua_level >= 2:
+                filtered = rua_geometry.distinct(all_cands, b.retired_contacts)
+                if not filtered:
+                    return _finish('execute_grasp_transaction', dict(
+                        status='unknown', reason='unchanged_exhausted_contacts_relocalize', attempts=[],
+                        target=target_name, arm=a['arm']))
+            elif not filtered:
                 # Reset tabu for this target if every candidate was exhausted
                 b.failed_grasp_keys = {k for k in b.failed_grasp_keys if not k.startswith(f'{target_name}:')}
                 filtered = list(all_cands)
@@ -1982,6 +2031,8 @@ class LiberoBackend:
                 lift = np.asarray(cand['lift_xyz'], dtype=np.float64)
                 q = np.asarray(cand['quat_wxyz'], dtype=np.float64)
                 att = dict(candidate_key=ckey, provider=cand.get('provider'), approach_xyz=cand['approach_xyz'], contact_xyz=cand['contact_xyz'])
+                if b.rua_level >= 2:
+                    b.retired_contacts.append((ckey, con.copy()))
                 try:
                     snap_pre = e.observe()
                     if snap_pre.get('last_gripper_command') != 'open' or (snap_pre.get('gripper_normalized') or 0.0) < 0.70:
@@ -2020,6 +2071,11 @@ class LiberoBackend:
                     attempts.append(att)
 
                     if ver.get('status') == 'verified':
+                        if b.rua_level >= 2:
+                            b.retired_contacts.pop()
+                            b.last_release = None
+                        if b.rua_level:
+                            b.grasp_depth = float(con[2] - entry['bbox_min_xyz'][2])
                         return _finish('execute_grasp_transaction', dict(
                             status='verified',
                             arm=a['arm'],
@@ -2079,6 +2135,9 @@ class LiberoBackend:
                     reason='destination_not_localized',
                 ))
 
+            if b.rua_level and 'clearance_m' not in a and b.held_hint == obj_name and b.grasp_depth is not None:
+                # Account for the distance from the contact to the bottom of the held object.
+                clearance = float(np.clip(b.grasp_depth + .009, .022, .115))
             cands = b._build_place_candidates(dest_name, entry, clearance_m=clearance, offset_xy=a.get('offset_xy'))
             used_cand = None
             plan_errors = []
@@ -2112,6 +2171,9 @@ class LiberoBackend:
             # 3. Release object cleanly
             b._drive_gripper(segment, 1.0)
 
+            if b.rua_level >= 2:
+                b.last_release = dict(object=obj_name, destination=dest_name, tick=b.tick)
+            b.grasp_depth = None
             # 4. Retract vertically out of sightline
             app = np.asarray(used_cand['approach_xyz'], dtype=np.float64)
             con = np.asarray(used_cand['contact_xyz'], dtype=np.float64)

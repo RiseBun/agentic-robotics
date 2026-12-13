@@ -440,6 +440,17 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
 
   // Compact sliding history of text turns (images only attached on latest user message to save tokens!)
   const history = [];
+  const trial = process.env.RUA_TRIAL || "base";
+  const simple = trial === "r3" && args.mode === "verified_v3" && args.suite === "scene_factory"
+    && requiredSubgoals.length === 1 && ["on", "inside"].includes(requiredSubgoals[0].predicate);
+  const queued = [];
+  if (simple) {
+    const sg = requiredSubgoals[0];
+    for (const query of [sg.object, sg.support || sg.container]) {
+      queued.push({decision: "run_primitive", primitive: {name: "localize_3d", arguments: {query}}});
+    }
+  }
+  let modelCalls = 0;
 
   for (let step = 1; step <= args.maxDecisions; step++) {
     obs = await apiReq(baseUrl, token, "GET", `/episodes/${epId}/observe`);
@@ -525,7 +536,12 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     let llm;
     try {
       const temp = (lastHadParseError || lastHadRepeatQuery) ? 0.25 : 0.0;
-      llm = await callVllm(args.vllmUrl, args.model, messages, temp);
+      if (queued.length) {
+        llm = {content: JSON.stringify(queued.shift()), elapsedMs: 0, usage: {}};
+      } else {
+        modelCalls += 1;
+        llm = await callVllm(args.vllmUrl, args.model, messages, temp);
+      }
       lastHadRepeatQuery = false;
     } catch (err) {
       trace.push({ step, error: `vllm_error: ${err.message}` });
@@ -776,6 +792,12 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
         error: seg?.error || null,
         elapsedMs: llm.elapsedMs,
       });
+      if (simple && prim.name === "execute_place_transaction" && pres.status === "verified"
+          && pres.relation === requiredSubgoals[0].predicate && pres.held_object === targetObjAlias
+          && pres.target === destObjAlias && seg?.execution === "completed") {
+        // Still run a separate public verify_state through the same finish path.
+        queued.push({decision: "finish"});
+      }
       const histRes =
         (args.mode === "verified_v3" || args.mode === "dual_system") && prim.name === "localize_3d" && pres.spatial_relations
           ? {
@@ -835,6 +857,8 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
     slowBrainRescue: fastSkillAttempted && !fastSkillVerified && offlineSuccess,
     fastSkillWallSec: Number(fastSkillWallSec.toFixed(2)),
     decisions,
+    modelCalls,
+    trial,
     wallSec,
     avgLlmSec: decisions ? Number((totalLlmMs / decisions / 1000).toFixed(2)) : 0,
     totalPromptTokens,
