@@ -726,6 +726,10 @@ class LiberoBackend:
         task_ref = f'{suite}:{task_id}'
 
         v2s_scene = payload.get('video2sim_scene') or os.environ.get('LIBERO_V2S_SCENE') or None
+        if suite == 'scene_factory':
+            v2s_scene = os.environ.get('LIBERO_FACTORY_SCENE')
+            if not v2s_scene:
+                raise ValueError('LIBERO_FACTORY_SCENE is required for scene_factory')
         if self._adapter_factory is not None:
             self.adapter = self._adapter_factory(suite=suite, task_id=task_id, init_mode=init_mode)
         elif suite == 'video2sim' or v2s_scene:
@@ -747,6 +751,10 @@ class LiberoBackend:
             )
 
         seed = int(self.episode.seed) if self.episode.seed > 0 else 1
+        if suite == 'scene_factory' and self._adapter_factory is None:
+            if (self.adapter.registry.spec.get('schema') != 'scene_factory.v1'
+                    or self.adapter.registry.spec.get('seed') != seed):
+                raise ValueError('scene_factory manifest schema or seed does not match the episode')
         obs = self.adapter.reset(task_ref, seed=seed)
         with self._obs_lock:
             self.latest_obs = obs
@@ -781,7 +789,7 @@ class LiberoBackend:
                 or float(np.max(np.abs(q_now - self._last_rec_q))) > 1.5e-4
                 or abs(grip_now - (self._last_rec_grip or 0.0)) > 2.0e-3
             )
-            if moved:
+            if moved or self.task_meta.get('suite') == 'scene_factory':
                 sz = self.dataset_img_size
                 ov_rgb = np.asarray(
                     Image.fromarray(np.asarray(obs_pre.cameras['agentview'].rgb, dtype=np.uint8)).resize((sz, sz), Image.Resampling.BILINEAR),
@@ -821,6 +829,14 @@ class LiberoBackend:
             }
         )
         res = self.adapter.step(action)
+        if self.record_dataset and self.task_meta.get('suite') == 'scene_factory' and self._traj_buf:
+            row = self._traj_buf[-1]
+            if row['tick'] == self.tick:
+                if res.observation is None:
+                    self._traj_buf.pop()
+                else:
+                    after = res.observation.robot_state.end_effector_poses['primary']
+                    row['delta_eef_xyz'] = np.asarray(after.position, dtype=np.float32) - row['tcp_xyz']
         if res.observation is not None:
             with self._obs_lock:
                 self.latest_obs = res.observation
@@ -844,6 +860,11 @@ class LiberoBackend:
             obs_g.create_dataset('gripper_pos', data=np.stack([r['gripper_pos'] for r in buf]))
             actions = np.concatenate([np.stack([r['action_qpos'] for r in buf]), np.stack([r['action_gripper'] for r in buf])], axis=1)
             hf.create_dataset('actions', data=actions.astype(np.float32))
+            if self.task_meta.get('suite') == 'scene_factory':
+                hf.create_dataset('delta_eef_xyz', data=np.stack([r['delta_eef_xyz'] for r in buf]))
+                hf.attrs['delta_eef_xyz_frame'] = 'world'
+                hf.attrs['delta_eef_xyz_units'] = 'm'
+                hf.attrs['scene_name'] = self.task_meta['task_name']
             hf.create_dataset('ticks', data=np.array([r['tick'] for r in buf], dtype=np.int32))
             hf.create_dataset('sim_times', data=np.array([r['sim_time'] for r in buf], dtype=np.float32))
             hf.attrs['suite'] = str(self.task_meta.get('suite', ''))
@@ -951,6 +972,10 @@ class LiberoBackend:
                 gripper_normalized=grip,
                 gripper_command=float(self.episode.gripper),
             )
+            if self.task_meta.get('suite') == 'scene_factory':
+                from .scene_factory.physics_gate import check_success
+                row['placement'] = {}
+                check_success(self.adapter._env.env, row['placement'])
             with (self.episode.directory / 'evaluation-private.jsonl').open('a', encoding='utf-8') as f:
                 f.write(json.dumps(row) + '\n')
         except Exception:

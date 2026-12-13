@@ -47,13 +47,14 @@ class Video2SimRegistry:
         self.spec_path = Path(scene_spec_path).resolve()
         self.spec = json.loads(self.spec_path.read_text(encoding="utf-8"))
         scene_name = str(self.spec.get("scene_name") or self.spec_path.parent.name)
+        suite = "scene_factory" if self.spec.get("schema") == "scene_factory.v1" else "video2sim"
         self._meta = Video2SimTaskMetadata(
-            suite_name="video2sim",
+            suite_name=suite,
             task_id=0,
             task_name=scene_name,
-            task_ref=f"video2sim:{scene_name}",
+            task_ref=f"{suite}:{scene_name}",
             language=str(self.spec.get("task_language", "Pick the object and place it on the plate")),
-            family="video2sim",
+            family=suite,
             bddl_path=self.spec_path,
             init_state_count=0,
         )
@@ -161,6 +162,18 @@ def _build_env_class():
                 ],
             )
 
+            if self.spec.get("appearance"):
+                style = self.spec["appearance"]
+                camera = mujoco_arena.worldbody.find(".//camera[@name='agentview']")
+                pos = np.fromstring(camera.get("pos"), sep=" ")
+                camera.set("pos", " ".join(map(str, pos + style["camera_delta"])))
+                for light in mujoco_arena.worldbody.iter("light"):
+                    rgb = np.fromstring(light.get("diffuse", "0.7 0.7 0.7"), sep=" ")
+                    light.set("diffuse", " ".join(map(str, rgb * style["brightness"])))
+                wall = mujoco_arena.asset.find("texture[@name='tex-light-gray-plaster']")
+                if wall is not None:
+                    wall.set("file", style["wall"])
+
             self._v2s_objects = []
             self._v2s_obj_meta = {}
             for item in self.spec.get("objects", []):
@@ -168,6 +181,7 @@ def _build_env_class():
                 xml_path = str(Path(item["xml_path"]).resolve())
                 obj = MujocoXMLObject(
                     fname=xml_path,
+                    duplicate_collision_geoms=not item.get("kitchen_mesh", False),
                     name=oid,
                     joints=[dict(type="free", damping="0.0005")],
                 )
@@ -188,6 +202,19 @@ def _build_env_class():
 
         def _reset_internal(self):
             super()._reset_internal()
+            if self.spec.get("schema") == "scene_factory.v1":
+                from .scene_factory.physics_gate import settle
+
+                for obj in self._v2s_objects:
+                    meta = self._v2s_obj_meta[obj.name]
+                    yaw = meta["yaw_rad"] / 2
+                    self.sim.data.set_joint_qpos(obj.joints[0], np.array([
+                        *meta["world_xy"], self.table_offset[2] + meta["spawn_z_offset"],
+                        math.cos(yaw), 0.0, 0.0, math.sin(yaw),
+                    ]))
+                self.sim.forward()
+                settle(self)
+                return
             rng = np.random.RandomState(self._v2s_seed)
             rand_cfg = self.spec.get("randomization", {})
             # seed == 1 reproduces the exact reconstructed real-photo layout (digital twin)
@@ -238,6 +265,10 @@ def _build_env_class():
             return 1.0 if self._check_success() else 0.0
 
         def _check_success(self) -> bool:
+            if self.spec.get("schema") == "scene_factory.v1":
+                from .scene_factory.physics_gate import check_success
+
+                return check_success(self)
             goal = self.spec.get("goal") or {}
             t_id = goal.get("target_id")
             d_id = goal.get("destination_id")

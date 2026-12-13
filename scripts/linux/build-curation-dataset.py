@@ -158,6 +158,8 @@ def main():
             pub_ok = meta.get('finalStatus') == 'completed_verified' and bool(meta.get('publicClaimedSuccess'))
             if not args.allow_unverified and not pub_ok:
                 continue
+            if meta.get('suite') == 'scene_factory' and not meta.get('offlineSuccess'):
+                continue
             h5_path = run_dir / 'runtime-records' / ep_id / 'demo_trajectory.h5'
             if not h5_path.exists():
                 continue
@@ -258,6 +260,11 @@ def main():
                     arr = src[f'obs/{k}'][:][keep_idx]
                     obs_g.create_dataset(k, data=arr, compression=comp)
                 demo_g.create_dataset('actions', data=src['actions'][:][keep_idx])
+                if 'delta_eef_xyz' in src:
+                    demo_g.create_dataset('delta_eef_xyz', data=src['delta_eef_xyz'][:][keep_idx])
+                    for key in ('delta_eef_xyz_frame', 'delta_eef_xyz_units', 'scene_name'):
+                        if key in src.attrs:
+                            demo_g.attrs[key] = src.attrs[key]
                 demo_g.attrs['suite'] = str(meta.get('suite', ''))
                 demo_g.attrs['task_id'] = int(meta.get('taskId', -1))
                 demo_g.attrs['seed'] = int(meta.get('seed', -1))

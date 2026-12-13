@@ -53,6 +53,12 @@ function parseArgs(argv) {
     else if (k === "--record-dataset") { args.recordDataset = true; }
     else if (k === "--grasp-rim" && v) { args.graspRim = v.trim(); i++; }
     else if (k === "--v2s-scene" && v) { args.v2sScene = path.isAbsolute(v) ? v : path.join(repoRoot, v); args.suite = "video2sim"; args.tasks = [0]; i++; }
+    else if (k === "--factory-scene" && v) {
+      args.factoryScene = path.resolve(v);
+      args.suite = "scene_factory";
+      args.tasks = [0];
+      i++;
+    }
     else if (k === "--skill-library" && v) { args.skillLibrary = path.isAbsolute(v) ? v : path.join(repoRoot, v); i++; }
     else if (k === "--cam-res" && v && v.includes("x")) {
       const [w, h] = v.split("x").map((x) => Number(x.trim()));
@@ -840,8 +846,13 @@ async function runSingleEpisode(args, baseUrl, token, runtimeRoot, taskId, seed)
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const armDir = path.join(args.out, `arm_${args.mode}`);
-  await fs.rm(armDir, { recursive: true, force: true }).catch(() => {});
-  await fs.mkdir(armDir, { recursive: true });
+  if (args.factoryScene) {
+    await fs.mkdir(args.out, { recursive: true });
+    await fs.mkdir(armDir);
+  } else {
+    await fs.rm(armDir, { recursive: true, force: true }).catch(() => {});
+    await fs.mkdir(armDir, { recursive: true });
+  }
   const runtimeRoot = path.join(armDir, "runtime-records");
   await fs.mkdir(runtimeRoot, { recursive: true });
   const token = `libero-pilot-token-${crypto.randomUUID()}`;
@@ -868,6 +879,7 @@ s.serve_forever()`;
       LIBERO_CAM_HEIGHT: String(args.cameraHeight),
       ...(args.graspRim ? { LIBERO_GRASP_RIM: args.graspRim } : {}),
       ...(args.v2sScene ? { LIBERO_V2S_SCENE: args.v2sScene } : {}),
+      ...(args.factoryScene ? { LIBERO_FACTORY_SCENE: args.factoryScene } : {}),
       ...(args.skillLibrary ? { LIBERO_SKILL_LIBRARY: args.skillLibrary } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
