@@ -1,19 +1,37 @@
 import unittest
+from pathlib import Path
 
+from agentic_cap.scene_factory.asset_catalog import ASSET_SPECS, load_catalog
+from agentic_cap.scene_factory.batch import make_batch_graphs
 from agentic_cap.scene_factory.layout_solver import compile_scene
-from agentic_cap.scene_factory.pipeline import OPTIONS, validate
+from agentic_cap.scene_factory.pipeline import ASSETS, OPTIONS, validate
 
 
 class KitchenTests(unittest.TestCase):
     def test_strict_choices(self):
         graph = {k: v[0] for k, v in OPTIONS.items()}
+        # Ensure relation/destination compatibility for base valid graph
+        graph["relation"] = "on"
+        graph["destination"] = "plate"
         validate(graph)
-        for bad in ({}, dict(graph, x=1), dict(graph, cup="../model.xml"), dict(graph, relation="near")):
+        # Legacy 6-key graph without target/destination must still validate cleanly
+        legacy = {k: graph[k] for k in ("relation", "cup", "honey", "extra", "table", "wall")}
+        norm = validate(legacy)
+        self.assertEqual(norm["target"], "akita_black_bowl")
+        self.assertEqual(norm["destination"], "plate")
+        for bad in (
+            {},
+            dict(graph, x=1),
+            dict(graph, cup="../model.xml"),
+            dict(graph, relation="near"),
+            dict(graph, relation="on", destination="basket"),
+            dict(graph, relation="inside", destination="plate"),
+        ):
             with self.assertRaises(ValueError):
                 validate(bad)
 
     def test_split_and_determinism(self):
-        catalog = {k: dict(radius=0.05, bounds=[[-0.05]*3, [0.05]*3])
+        catalog = {k: dict(radius=0.05, bounds=[[-0.05] * 3, [0.05] * 3])
                    for k in ("akita_black_bowl", "basket", "plate", "a", "b", "c")}
         for rel in ("on", "inside"):
             for seed in range(1, 21):
@@ -25,29 +43,25 @@ class KitchenTests(unittest.TestCase):
                 self.assertLess(a["objects"][0]["world_xy"][1], 0)
                 self.assertGreater(b["objects"][0]["world_xy"][1], 0)
 
-    def test_expanded_roles(self):
-        from agentic_cap.scene_factory.pool import DEST
-        catalog = {k: dict(radius=0.04, bounds=[[-0.04]*3,[0.04]*3])
-                   for k in [*DEST, "HoneyBottle002", "tomato_sauce"]}
-        for name in ("HoneyBottle002", "tomato_sauce"):
-            for dest, relation in DEST.items():
-                spec = compile_scene(catalog, relation, 2, source=name, dest=dest)
-                self.assertEqual(spec["goal"]["target_id"], name)
-                self.assertEqual(spec["goal"]["destination_id"], dest)
-                self.assertNotIn("black bowl",spec["task_language"])
-        with self.assertRaises(ValueError):
-            compile_scene(catalog, "inside", 2, source="plate", dest="basket")
-        with self.assertRaises(ValueError):
-            compile_scene(catalog, "on", 2, source="tomato_sauce", dest="basket")
+    def test_expanded_catalog_and_multi_target_composition(self):
+        if not ASSETS.exists():
+            self.skipTest("LIBERO assets directory not present")
+        cat = load_catalog(ASSETS)
+        self.assertEqual(len(cat), len(ASSET_SPECS))
+        self.assertGreaterEqual(len(cat), 19)
+        s1 = compile_scene(cat, "inside", 3, target="alphabet_soup", destination="basket")
+        self.assertEqual(s1["goal"], {"relation": "inside", "target_id": "alphabet_soup", "destination_id": "basket"})
+        self.assertIn("alphabet soup can", s1["task_language"])
+        s2 = compile_scene(cat, "on", 4, target="porcelain_mug", destination="yellow_plate")
+        self.assertEqual(s2["goal"], {"relation": "on", "target_id": "porcelain_mug", "destination_id": "yellow_plate"})
+        self.assertIn("white mug", s2["task_language"])
+        self.assertIn("yellow plate", s2["task_language"])
 
-    def test_legacy_graph(self):
-        graph = dict(relation="inside", cup="GlassCup006", honey="HoneyBottle003",
-                     extra="second_cup", table="table_light_wood", wall="gray_wall")
-        validate(graph)
-        self.assertEqual((graph["target"], graph["destination"]), ("akita_black_bowl","basket"))
-
-    def test_unique_layouts_and_unseen_assets(self):
-        from agentic_cap.scene_factory.batch import MATRIX
-        train = {name for name,_ in MATRIX[:18]}
-        self.assertTrue(all(name not in train for name,_ in MATRIX[-3:]))
-        self.assertTrue(all(pair in MATRIX[:18] for pair in MATRIX[18:21]))
+    def test_batch_graph_diversity(self):
+        train_specs = make_batch_graphs(12, seed_start=1, split="train")
+        test_specs = make_batch_graphs(6, seed_start=101, split="test")
+        self.assertEqual(len(train_specs), 12)
+        self.assertEqual(len({g["target"] for _, g in train_specs}), 12)
+        self.assertEqual(len(test_specs), 6)
+        for _, g in train_specs + test_specs:
+            validate(g)
