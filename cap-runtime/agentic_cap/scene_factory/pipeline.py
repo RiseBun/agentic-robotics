@@ -13,6 +13,7 @@ from PIL import Image
 
 from .pool import DEST, paths, resolve
 from .layout_solver import compile_scene
+from .recording import validate_raw
 
 from ..video2sim_env import make_video2sim_adapter
 
@@ -115,16 +116,7 @@ def run(args, out, report):
         return
     raw = arm/"runtime-records"/ep["episodeId"]/"demo_trajectory.h5"
     with h5py.File(raw) as f:
-        ticks = f["ticks"][:]
-        n = len(ticks)
-        if n < 30 or np.any(np.diff(ticks) <= 0):
-            raise ValueError("invalid trajectory ticks")
-        for key, shape in [("actions", (n, 8)), ("delta_eef_xyz", (n, 3)), ("obs/tcp_xyz", (n, 3))]:
-            if f[key].shape != shape or not np.isfinite(f[key][:]).all():
-                raise ValueError(key)
-        idx = np.diff(ticks) == 1
-        np.testing.assert_allclose(f["delta_eef_xyz"][:-1][idx], np.diff(f["obs/tcp_xyz"][:], axis=0)[idx], atol=1e-7)
-        report["raw_steps"] = n
+        report["raw_steps"] = validate_raw(f)
     if args.split == "train":
         dest = out/"candidate.h5"
         subprocess.run([sys.executable, "scripts/linux/build-curation-dataset.py",

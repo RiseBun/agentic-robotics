@@ -1,5 +1,6 @@
 """Assemble only verified direct demonstrations. Retain all outcomes for evaluation."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -8,13 +9,32 @@ import h5py
 import numpy as np
 
 from .pipeline import write
+from .recording import validate_raw
 
 
 def read(p):
     return json.loads(p.read_text())
 
 
-def inspect(root, row):
+def trial_report(scene, folder, spec, preflight):
+    """Use the frozen scene's preflight and the rerun's own scores and recording."""
+    source = read(folder / "source.json")
+    digest = hashlib.sha256((scene / "scene_spec.json").read_bytes()).hexdigest()
+    if source["sha256"] != digest or source["seed"] != spec["seed"]:
+        raise ValueError(f"{folder} scene changed")
+    arm = folder / "arm_verified_v3"
+    ep = read(arm / f"ep_t0_s{spec['seed']}.json")
+    if (ep["seed"] != spec["seed"] or ep["suite"] != "scene_factory"
+            or ep["trial"] != source["trial"] or ep["trial"] != folder.parent.name
+            or ep["mode"] != "verified_v3" or ep.get("fastSkillAttempted")):
+        raise ValueError(f"{folder} unexpected trial")
+    report = dict(settled=preflight["settled"], preflight=preflight["preflight"],
+                  episode=ep["episodeId"], status=ep["finalStatus"], trial=ep["trial"],
+                  public=ep["publicClaimedSuccess"], offline=ep["offlineSuccess"], sha256=digest)
+    return report, arm
+
+
+def inspect(root, row, trial=None):
     scene = root/f"s{row['index']:02d}"
     if not (scene/"report.json").exists():
         raise FileNotFoundError(scene)
@@ -29,6 +49,9 @@ def inspect(root, row):
             or graph["destination"] != spec["goal"]["destination_id"]):
         raise ValueError(f"{scene} manifest mismatch")
     arm = scene/"pilot/arm_verified_v3"
+    if trial is not None:
+        report, arm = trial_report(scene, trial / scene.name, spec, report)
+        result["report"] = report
     ep = read(arm/f"ep_t0_s{row['seed']}.json")
     if ep["episodeId"] != report["episode"] or ep["language"] != spec["task_language"]:
         raise ValueError(f"{scene} episode mismatch")
@@ -41,11 +64,13 @@ def inspect(root, row):
         return dict(result, reason="verification")
     if row["split"] == "test":
         return dict(result, reason="holdout")
-    if not report.get("curated_steps"):
+    if trial is None and not report.get("curated_steps"):
         raise ValueError(f"missing data {scene}")
     with h5py.File(rec/"demo_trajectory.h5") as f:
         actions = f["actions"][:]
         ticks = f["ticks"][:]
+        if trial is not None:
+            validate_raw(f)
         closed = actions[:,7] < 0.5
         flips = int(np.count_nonzero(np.diff(closed)))
         result.update(flips=flips, steps=len(ticks))
@@ -60,16 +85,19 @@ def inspect(root, row):
     return dict(result, reason="accepted", arm=str(arm))
 
 
-def assemble(root):
+def assemble(root, trial=None):
+    output = root if trial is None else trial
+    if trial is not None and (output / "train.h5").exists():
+        raise FileExistsError(output / "train.h5")
     plan = read(root/"plan.json")
-    rows = [inspect(root,r) for r in plan]
+    rows = [inspect(root, r, trial) for r in plan]
     if len({r["seed"] for r in rows}) != len(rows):
         raise ValueError("overlap between scene seeds")
-    write(root/"audit.json", rows)
+    write(output/"audit.json", rows)
     selected = [r for r in rows if r["reason"] == "accepted"]
     if not selected:
         raise ValueError("no clean demonstrations")
-    dest = root/"train.h5"
+    dest = output/"train.h5"
     if dest.exists():
         raise FileExistsError(dest)
     subprocess.run([sys.executable,"scripts/linux/build-curation-dataset.py","--runs",
@@ -94,11 +122,13 @@ def assemble(root):
                               public=sum(bool(r["report"].get("public")) for r in group),
                               both=sum(bool(r["report"].get("public") and r["report"].get("offline")) for r in group),
                               accepted=sum(r["reason"] == "accepted" for r in group))
-    write(root/"summary.json",summary)
+    write(output/"summary.json",summary)
     print(summary)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("root",type=Path)
-    assemble(parser.parse_args().root)
+    parser.add_argument("--trial", type=Path, help="Assemble this replay separately from archived pilots")
+    args = parser.parse_args()
+    assemble(args.root, args.trial)

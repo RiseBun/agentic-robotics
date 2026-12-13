@@ -58,7 +58,10 @@ def episode(p):
                 seen.add(key)
             if ok and res.get("gripper_normalized") is not None and res["gripper_normalized"] < .03:
                 near_closed += 1
-    return dict(file=str(p), suite=ep["suite"], id=ep["episodeId"],seed=ep["seed"],
+    messages = [str(t.get("error") or "") for t in trace]
+    return dict(timeouts=sum("timed out" in m and "Segment" in m for m in messages),
+                busy=sum("Busy or unavailable episode" in m for m in messages),
+                file=str(p), suite=ep["suite"], id=ep["episodeId"],seed=ep["seed"],
                 wall=ep["wallSec"], public=ep["publicClaimedSuccess"], physical=ep["offlineSuccess"],
                 llm=sum((a.get("elapsedMs") or 0) for a in trace)/1000,
                 tokens=ep["totalPromptTokens"]+ep["totalCompletionTokens"],
@@ -74,6 +77,7 @@ def summary(rows):
     both = sum(x["physical"] and x["public"] for x in rows)
     return dict(n=n, median_wall=round(statistics.median(x["wall"] for x in rows), 2),
                 total_wall_per_verified=round(wall/both, 2) if both else None,
+                timeouts=sum(x["timeouts"] for x in rows), busy=sum(x["busy"] for x in rows),
                 unfinished_segments=sum(x["unfinished"] for x in rows),
                 physical=sum(x["physical"] for x in rows),public=sum(x["public"] for x in rows),
                 both=both,
@@ -119,21 +123,9 @@ def inspect_scene(folder, spec, digest, archived=False):
 
 def check_trajectory(path):
     import h5py
-    import numpy as np
+    from agentic_cap.scene_factory.recording import validate_raw
     with h5py.File(path) as f:
-        ticks = f["ticks"][:]
-        n = len(ticks)
-        if n < 30 or np.any(np.diff(ticks) <= 0):
-            raise ValueError(f"Invalid ticks: {path}")
-        for name, dim in [("actions", 8), ("obs/tcp_xyz", 3), ("delta_eef_xyz", 3)]:
-            if f[name].shape != (n, dim) or not np.isfinite(f[name][:]).all():
-                raise ValueError(f"Invalid {name}: {path}")
-        valid = np.diff(ticks) == 1
-        if not valid.any():
-            raise ValueError(f"No contiguous ticks: {path}")
-        np.testing.assert_allclose(f["delta_eef_xyz"][:-1][valid],
-                                   np.diff(f["obs/tcp_xyz"][:], axis=0)[valid], atol=1e-7)
-    return n
+        return validate_raw(f)
 
 
 def compare(args):

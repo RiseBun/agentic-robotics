@@ -1,5 +1,7 @@
 # Agentic Robotics — embuddies + CaP
 
+> [2026-12-13 项目进展与复测方法](docs/rua-progress-20261213.md) · [场景工厂与数据采集](docs/scene-factory.md)
+
 一个可观察、可中断、能根据失败反馈调整动作的机器人智能体原型。主模型根据公开图像、事实和任务节点选择注册技能，或生成受限 Python；CaP Runtime 在同一环境内持续执行和验证，模型思考期间仿真不暂停。统一架构仍在改造验收中。当前主要运行环境和持续集成验收平台均为 Linux；后续开发在 Thor 上进行。
 
 保留 CaP-X 的 cube_lifting、cube_stack、cube_restack，并新增基于 MuJoCo / robosuite 的通用桌面实验模式：持有、支撑物摆放、区域摆放、拆堆、反转堆叠和多对象组合。真机接口暂空；尚未证明跨硬件泛化、长期自治或持续自我改进。
