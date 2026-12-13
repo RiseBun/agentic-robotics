@@ -4,13 +4,18 @@ import random
 DESTINATION = {"on": "plate", "inside": "basket"}
 
 
-def compile_scene(catalog, relation, seed, *, distractor=False, props=(), mirror=False):
+def compile_scene(catalog, relation, seed, *, distractor=False, props=(), mirror=False, source="akita_black_bowl", dest=None):
     if type(seed) is not int or seed < 1:
         raise ValueError("seed must be a positive integer")
     if relation not in DESTINATION:
         raise ValueError(f"unsupported relation {relation}")
-    source, dest = "akita_black_bowl", DESTINATION[relation]
+    from .pool import DEST, label
+    dest = dest or DESTINATION[relation]
+    if DEST.get(dest) != relation or source in DEST:
+        raise ValueError("invalid asset roles")
     names = [source, dest] + (["red_ramekin"] if distractor else []) + list(props)
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate instances")
     rng = random.Random(seed)
     poses, objects = [], []
     for i, name in enumerate(names):
@@ -22,6 +27,9 @@ def compile_scene(catalog, relation, seed, *, distractor=False, props=(), mirror
             y = rng.uniform(-0.19, -0.08) if i == 0 else rng.uniform(0.09, 0.20) if i == 1 else rng.uniform(-0.30, 0.30)
             if mirror:
                 y = -y
+            # Preserve the Panda reset envelope for tall props beside the palm.
+            if i >= 2 and math.hypot(x + 0.20, y) < r + 0.125:
+                continue
             if props and i >= 2 and abs(x) < 0.12:
                 continue
             if all(math.hypot(x-a, y-b) >= r+c+0.035 for a, b, c in poses):
@@ -34,7 +42,7 @@ def compile_scene(catalog, relation, seed, *, distractor=False, props=(), mirror
     return {
         "schema": "scene_factory.v1", "seed": seed,
         "scene_name": f"{relation}-{seed}" + ("-clutter" if distractor else ""),
-        "task_language": f"Pick the akita black bowl and place it {relation} the {dest}",
+        "task_language": f"Pick the {label(source)} and place it {relation} the {label(dest)}",
         "objects": objects,
         "goal": {"relation": relation, "target_id": source, "destination_id": dest},
     }

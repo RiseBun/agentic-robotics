@@ -51,6 +51,9 @@ def check_success(env, diagnostics=None):
     if supports != {d} or sim.data.body_xmat[t, 8] < 0.94:
         return False
     target, dest = sim.data.body_xpos[[t, d]]
+    if goal["destination_id"] == "wooden_tray":
+        local = (target-dest) @ sim.data.body_xmat[d].reshape(3,3)
+        return bool(abs(local[0]) < 0.11 and abs(local[1]) < 0.055 and local[2] > 0)
     if goal["relation"] == "on":
         return bool(np.linalg.norm(target[:2] - dest[:2]) < 0.03 and target[2] > dest[2])
     meta = env._v2s_obj_meta[goal["destination_id"]]
@@ -60,7 +63,12 @@ def check_success(env, diagnostics=None):
     geoms = np.flatnonzero((sim.model.geom_bodyid == t) & (sim.model.geom_group == 0))
     excess = []
     for g in geoms:
-        corners = SIGNS * sim.model.geom_size[g]
+        mesh = sim.model.geom_dataid[g]
+        if mesh >= 0 and sim.model.geom_type[g] == 7:
+            start = sim.model.mesh_vertadr[mesh]
+            corners = sim.model.mesh_vert[start:start+sim.model.mesh_vertnum[mesh]]
+        else:
+            corners = SIGNS * sim.model.geom_size[g]
         world = corners @ sim.data.geom_xmat[g].reshape(3, 3).T + sim.data.geom_xpos[g]
         excess.append(np.abs((world-center) @ frame).max(axis=0) - sim.model.site_size[sid])
     if not excess:
@@ -96,7 +104,7 @@ def inspect_layout(env):
         if visible < 60:
             raise ValueError(f"{name} insufficient visible pixels: {visible}")
         point = sim.data.body_xpos[body].copy()
-        point[2] += (0.035 if role == "target_id" else env._v2s_obj_meta[name]["bounds"][1][2]+0.065)
+        point[2] += (sum(v[2] for v in env._v2s_obj_meta[name]["bounds"])/2 if role == "target_id" else env._v2s_obj_meta[name]["bounds"][1][2]+0.065)
 
         def error(q):
             data.qpos[idx] = q

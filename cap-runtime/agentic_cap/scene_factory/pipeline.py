@@ -11,15 +11,16 @@ import numpy as np
 import requests
 from PIL import Image
 
-from .asset_catalog import load_catalog
+from .pool import DEST, paths, resolve
 from .layout_solver import compile_scene
-from .kitchen import prepare
+
 from ..video2sim_env import make_video2sim_adapter
 
 ASSETS = Path("third_party/libero-pro/libero/libero/assets")
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 OPTIONS = {
-    "relation": ["on", "inside"],
+    "target": sorted(set(paths()) - set(DEST)),
+    "destination": list(DEST),
     "cup": ["GlassCup006", "GlassCup008"],
     "honey": ["HoneyBottle003", "HoneyBottle007"],
     "extra": ["red_ramekin", "second_cup"],
@@ -33,6 +34,11 @@ def write(path, value):
 
 
 def validate(graph):
+    if isinstance(graph, dict) and set(graph) == (set(OPTIONS)-{"target","destination"}) | {"relation"}:
+        if graph["relation"] not in ("on","inside"):
+            raise ValueError("invalid relation")
+        graph["destination"] = "plate" if graph.pop("relation") == "on" else "basket"
+        graph["target"] = "akita_black_bowl"
     if not isinstance(graph, dict) or set(graph) != set(OPTIONS):
         raise ValueError("invalid scene fields")
     for key, allowed in OPTIONS.items():
@@ -43,7 +49,7 @@ def validate(graph):
 def propose(prompt, seed):
     schema = dict(type="object", additionalProperties=False, required=list(OPTIONS),
                   properties={k: dict(type="string", enum=v) for k, v in OPTIONS.items()})
-    messages = [dict(role="system", content="Design a tabletop task. on means black bowl on plate, inside means black bowl in basket. Select props and textures. Return only JSON. Choices: "+json.dumps(OPTIONS)),
+    messages = [dict(role="system", content="Design a tabletop task. Choose one target and one destination. Baskets mean inside, plates and trays mean on. Select props and textures. Return only JSON. Choices: "+json.dumps(OPTIONS)),
                 dict(role="user", content=prompt)]
     res = requests.post("http://127.0.0.1:8000/v1/chat/completions", timeout=100,
                         json=dict(model=MODEL, messages=messages, seed=seed, temperature=0.4,
@@ -58,17 +64,17 @@ def propose(prompt, seed):
 
 def build(graph, seed, out, split):
     validate(graph)
-    catalog = load_catalog(ASSETS)
-    props = [graph["cup"], graph["honey"]]
-    props.append(next(k for k in OPTIONS["cup"] if k != graph["cup"]) if graph["extra"] == "second_cup" else "red_ramekin")
-    for name in props:
-        if name not in catalog:
-            path, = Path("third_party/nvidia-kitchen").glob(f"*/{name}/model.xml")
-            catalog[name] = dict(prepare(path, out/f"{name}.xml"), kitchen_mesh=True)
-    scene = compile_scene(catalog, graph["relation"], seed, props=props, mirror=split == "test")
+    source, dest = graph["target"], graph["destination"]
+    extra = next(k for k in OPTIONS["cup"] if k != graph["cup"]) if graph["extra"] == "second_cup" else "red_ramekin"
+    props = [graph["cup"], graph["honey"], extra]
+    # Avoid lookalikes under a single semantic instruction.
+    props = [k for k in props if not (k == source or (k.startswith("GlassCup") and source.startswith("GlassCup"))
+             or (k.startswith("HoneyBottle") and source.startswith("HoneyBottle")))]
+    catalog = resolve([source, dest, *props], out)
+    scene = compile_scene(catalog, DEST[dest], seed, props=props, mirror=split == "test", source=source, dest=dest)
     rng = random.Random(seed)
     textures = (ASSETS/"textures").resolve()
-    scene["table"] = {"texture_path": str(textures/(graph["table"]+".png"))}
+    scene["table"] = {"offset": [0.0, 0.0, 0.90], "texture_path": str(textures/(graph["table"]+".png"))}
     scene["appearance"] = dict(wall=str(textures/(graph["wall"]+".png")),
                                camera_delta=[rng.uniform(-0.009, 0.009) for _ in range(3)],
                                brightness=rng.uniform(0.82, 1.12))
@@ -97,7 +103,7 @@ def run(args, out, report):
     if args.preview:
         return
     cmd = ["node", "scripts/linux/run-libero-pilot.mjs", "--factory-scene", str(spec),
-           "--mode", "verified_v3", "--seeds", str(args.seed), "--max-decisions", "14",
+           "--mode", "verified_v3", "--seeds", str(args.seed), "--max-decisions", "9",
            "--out", str(out/"pilot"), "--record-dataset"]
     subprocess.run(cmd, check=True)
     arm = out/"pilot/arm_verified_v3"

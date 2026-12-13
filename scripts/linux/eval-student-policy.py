@@ -90,6 +90,10 @@ def main():
         from agentic_cap.video2sim_env import make_video2sim_adapter
         ad = make_video2sim_adapter(args.v2s_scene, camera_height=240, camera_width=320, horizon=args.max_steps + 50)
         task_ref = f'video2sim:{Path(args.v2s_scene).parent.name}'
+        if args.suite == 'scene_factory':
+            if seeds != [ad.registry.spec['seed']]:
+                raise ValueError("evaluate each factory manifest at its own seed")
+            task_ref = "scene_factory:0"
     else:
         ad = LiberoAdapter(camera_height=240, camera_width=320, horizon=args.max_steps + 50, init_mode='saved')
         task_ref = f'{args.suite}:{args.task_id}'
@@ -107,6 +111,7 @@ def main():
         closed_tcp_xy = None
         reopen_tcp_xy = None
         success = False
+        stable_steps = 0
         steps_taken = 0
         stalled_steps = 0
         prev_tcp = None
@@ -183,7 +188,8 @@ def main():
             )}))
             obs = res.observation
             steps_taken = step + 1
-            if ad.check_success():
+            stable_steps = stable_steps + 1 if ad.check_success() else 0
+            if stable_steps >= (10 if args.suite == 'scene_factory' else 1):
                 success = True
                 break
 

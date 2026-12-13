@@ -9,10 +9,12 @@ ROLES = {"akita_black_bowl": "graspable", "plate": "support",
 SIGNS = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
 
 
-def load_catalog(root):
+def load_catalog(root, entries=None):
     catalog = {}
-    for name, role in ROLES.items():
-        xml = (Path(root) / "stable_scanned_objects" / name / f"{name}.xml").resolve()
+    if entries is None:
+        entries = {k: (Path(root)/"stable_scanned_objects"/k/f"{k}.xml", role) for k, role in ROLES.items()}
+    for name, (path, role) in entries.items():
+        xml = path.resolve()
         body = ElementTree.parse(xml).find("./worldbody/body/body[@name='object']")
         if body is None:
             raise ValueError(f"missing object body in {xml}")
