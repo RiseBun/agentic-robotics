@@ -228,6 +228,15 @@ def build_app(state: StudioState) -> FastAPI:
             media_type="text/html; charset=utf-8",
         )
 
+    @app.post("/api/sync_spec")
+    def api_sync_spec(req: dict[str, Any]):
+        p = Path(str(req.get("spec_path", "")))
+        if not p.exists():
+            return {"ok": False, "error": f"spec not found: {p}"}
+        state.sync_mujoco_to_viser(p, seed=int(req.get("seed", 1)))
+        state.log(f"[EUA 2.0 Live Sync] {p.name}")
+        return {"ok": True, "spec": str(p)}
+
     @app.get("/api/state")
     def get_state():
         return {

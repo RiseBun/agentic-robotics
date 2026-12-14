@@ -98,8 +98,30 @@ def settle(env):
         still = np.max(np.linalg.norm(after - before, axis=1)) < 0.00008
         stable = stable + 1 if upright and still and not bad and id_set <= supported else 0
         if stable >= 25:
-            return
-    raise ValueError("scene failed MuJoCo 3D hierarchical settling checks")
+            return {"ok": True, "settled_objects": [n for n, _, _ in items]}
+    # Build rich per-object failure diagnostics so EUA 2.0 can perform targeted local repair!
+    bid_to_name = {b: n for n, b, _ in items}
+    unsupported = [n for n, b, _ in items if b not in supported]
+    tilted = {n: round(float(_body_upright_z(sim, b, m)), 3) for n, b, m in items if _body_upright_z(sim, b, m) <= 0.95}
+    disp = np.linalg.norm(after - before, axis=1)
+    moving = {n: round(float(disp[i]) * 1000.0, 3) for i, (n, _, _) in enumerate(items) if disp[i] >= 0.00008}
+    pen_pairs, col_pairs = [], []
+    for g1, g2, a, b, distance in _contacts(sim):
+        if a in id_set or b in id_set:
+            na = bid_to_name.get(a) or sim.model.body_id2name(a) or f"body_{a}"
+            nb = bid_to_name.get(b) or sim.model.body_id2name(b) or f"body_{b}"
+            if distance < -0.004 and g1 != g2:
+                pen_pairs.append(f"{na}<->{nb}({distance*1000:.1f}mm)")
+            if a in id_set and b in id_set and expected_parents.get(a) != b and expected_parents.get(b) != a:
+                col_pairs.append(f"{na}<->{nb}")
+    diag = {
+        "unsupported_objects": unsupported,
+        "tilted_objects": tilted,
+        "moving_objects_mm_per_step": moving,
+        "penetrations": pen_pairs[:6],
+        "unexpected_object_collisions": col_pairs[:6],
+    }
+    raise ValueError(f"scene failed MuJoCo 3D hierarchical settling checks: {diag}")
 
 
 def check_success(env, diagnostics=None):
