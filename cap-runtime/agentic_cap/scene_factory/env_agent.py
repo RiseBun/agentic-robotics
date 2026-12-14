@@ -3,6 +3,7 @@ modify, and physically validate hybrid MuJoCo manipulation scenes (Procedural + 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,7 @@ from ..video2sim_env import make_video2sim_adapter
 from .domain_randomization import apply_dr_to_scene, sample_progressive_dr
 from .hybrid_catalog import HybridAssetEngine
 from .layout_solver import compile_scene
-from .physics_gate import inspect_layout
+from .physics_gate import check_success, inspect_layout
 from .procedural_assets import (
     create_bowl,
     create_box,
@@ -89,6 +90,8 @@ def propose_hybrid_scene(
         "IMPORTANT: relation='on' requires destination role='support' (plate, yellow_plate, or a procedural create_tray); "
         "relation='inside' requires destination='basket'. "
         "target_id MUST be graspable (create_mug/bowl/box/can or LIBERO graspable). "
+        "All unused procedural assets are placed on the table as distractors. At most three distractors total. "
+        "Use unique lowercase snake_case identifiers. Use only the dimensions listed for each tool. "
         "color_rgb values must be in [0.0, 1.0]. Return ONLY valid JSON matching the schema."
     )
     res = requests.post(
@@ -115,6 +118,46 @@ def propose_hybrid_scene(
     return json.loads(res.json()["choices"][0]["message"]["content"])
 
 
+# Millimetres. Reject unsupported arguments before creating files.
+_DIMENSIONS = {
+    "create_mug": dict(diameter=(55, 115), height=(60, 145), wall_thickness=(4, 12), handle_depth=(15, 30)),
+    "create_bowl": dict(diameter=(70, 145), height=(32, 80), wall_thickness=(4, 12)),
+    "create_box": dict(width=(30, 110), depth=(30, 72), height=(20, 120)),
+    "create_tray": dict(width=(120, 260), depth=(120, 220), rim_height=(12, 60), wall_thickness=(5, 14)),
+    "create_cylinder_can": dict(diameter=(36, 68), height=(45, 130)),
+}
+
+
+def declared_props(design, catalog):
+    """Account for every explicitly requested asset before filling free DR slots."""
+    names = set(catalog)
+    goal = {design["target_id"], design["destination_id"]}
+    props = list(design.get("extra_libero_props") or [])
+    if len(set(props)) != len(props) or set(props) & goal or not set(props) <= names:
+        raise ValueError("invalid or duplicate LIBERO prop")
+    for item in design.get("procedural_assets", []):
+        name = item["name"]
+        if not re.fullmatch("[a-z][a-z0-9_]{0,63}", name) or name in names:
+            raise ValueError(f"invalid or duplicate asset ID: {name}")
+        names.add(name)
+        limits = _DIMENSIONS.get(item["tool"])
+        if not limits:
+            raise ValueError("unknown procedural tool")
+        for key, v in (item.get("dims_mm") or {}).items():
+            if key not in limits or type(v) not in (int, float) or not limits[key][0] <= v <= limits[key][1]:
+                raise ValueError(f"invalid dimension {name}.{key}")
+        if item.get("material", "ceramic") not in ("ceramic", "wood", "metal", "plastic", "cardboard"):
+            raise ValueError("unsupported material")
+        rgb = item["color_rgb"]
+        if len(rgb) != 3 or not all(type(v) in (int, float) and 0 <= v <= 1 for v in rgb):
+            raise ValueError("invalid RGB")
+        if name not in goal:
+            props.append(name)
+    if len(goal) != 2 or not goal <= names or len(props) > 3:
+        raise ValueError("expected distinct known goal IDs and at most three explicit props")
+    return props
+
+
 def build_and_validate_hybrid_scene(
     design: dict[str, Any],
     *,
@@ -130,12 +173,13 @@ def build_and_validate_hybrid_scene(
     out.mkdir(parents=True, exist_ok=True)
     engine = HybridAssetEngine(libero_assets_root, out / "assets")
 
+    props = declared_props(design, engine.catalog)
     created_specs = []
     for item in design.get("procedural_assets", []):
         tool = item["tool"]
-        name = "".join(c if (c.isalnum() or c == "_") else "_" for c in item["name"].strip()) or f"{tool}_{len(created_specs)}"
+        name = item["name"]
         dims = item.get("dims_mm") or {}
-        rgba = tuple(float(max(0.0, min(1.0, v))) for v in item["color_rgb"][:3]) + (1.0,)
+        rgba = tuple(item["color_rgb"]) + (1.0,)
         mat = item.get("material", "ceramic")
         vname = item.get("visual_name") or name.replace("_", " ")
         if tool == "create_mug":
@@ -172,6 +216,7 @@ def build_and_validate_hybrid_scene(
                 width=float(dims.get("width", 180)) / 1000.0,
                 depth=float(dims.get("depth", 150)) / 1000.0,
                 rim_height=float(dims.get("rim_height", 22)) / 1000.0,
+                wall_thickness=float(dims.get("wall_thickness", 8)) / 1000.0,
             )
         else:
             raise ValueError(f"Unsupported procedural tool: {tool}")
@@ -181,7 +226,6 @@ def build_and_validate_hybrid_scene(
     target_id = design["target_id"]
     dest_id = design["destination_id"]
     rel = design["relation"]
-    props = list(design.get("extra_libero_props") or [])
 
     dr = sample_progressive_dr(
         seed=seed, level=dr_level, split=split,
@@ -189,14 +233,16 @@ def build_and_validate_hybrid_scene(
         src_label=engine.catalog[target_id]["visual_name"],
         dst_label=engine.catalog[dest_id]["visual_name"],
     )
-    all_props = []
-    for p in props + dr["clutter_props"]:
+    all_props = list(props)
+    for p in dr["clutter_props"]:
+        if len(all_props) == 3:
+            break
         if p in engine.catalog and p not in (target_id, dest_id) and p not in all_props:
             all_props.append(p)
 
     scene = compile_scene(
         engine.catalog, rel, seed,
-        target=target_id, destination=dest_id, props=all_props[:3], mirror=(split == "test"),
+        target=target_id, destination=dest_id, props=all_props, mirror=(split == "test"),
     )
     scene = apply_dr_to_scene(scene, dr)
     scene["hybrid_sources"] = engine.summary()
@@ -206,12 +252,30 @@ def build_and_validate_hybrid_scene(
     spec_path.write_text(json.dumps(scene, indent=2), encoding="utf-8")
     (out / "design.json").write_text(json.dumps(design, indent=2), encoding="utf-8")
 
-    # Live MuJoCo physical settling + visibility + Panda IK validation!
+    return {
+        **validate_scene_spec(spec_path),
+        "created_procedural_assets": len(created_specs),
+        "hybrid_sources": engine.summary(),
+        "dr_level": dr_level,
+    }
+
+
+def validate_scene_spec(spec_path: Path) -> dict[str, Any]:
+    """Check the exact saved scene, including any edits, before policy execution."""
+    scene = json.loads(spec_path.read_text(encoding="utf-8"))
+    if scene["schema"] != "scene_factory.v1":
+        raise ValueError("expected a factory scene")
+    seed = scene["seed"]
     adapter = make_video2sim_adapter(spec_path, camera_width=640, camera_height=480)
     try:
         obs = adapter.reset("scene_factory:0", seed=seed)
-        preflight = inspect_layout(adapter._env.env)
-        preview_path = out / "preview.png"
+        env = adapter._env.env
+        if set(env._v2s_body_ids) != {obj["id"] for obj in scene["objects"]}:
+            raise ValueError("scene and simulated object IDs disagree")
+        if check_success(env):
+            raise ValueError("goal already satisfied at reset")
+        preflight = inspect_layout(env)
+        preview_path = spec_path.parent / "preview.png"
         Image.fromarray(obs.cameras["agentview"].rgb).save(preview_path)
     finally:
         adapter.close()
@@ -221,7 +285,6 @@ def build_and_validate_hybrid_scene(
         "preview_path": str(preview_path),
         "settled": True,
         "preflight": preflight,
-        "created_procedural_assets": len(created_specs),
-        "hybrid_sources": engine.summary(),
-        "dr_level": dr_level,
+        "initial_success": False,
+        "bodies": [obj["id"] for obj in scene["objects"]],
     }

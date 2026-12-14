@@ -16,3 +16,16 @@ def validate_raw(f):
     np.testing.assert_allclose(f["delta_eef_xyz"][:-1][adjacent],
                                np.diff(f["obs/tcp_xyz"][:], axis=0)[adjacent], atol=1e-7)
     return n
+
+
+def quality_issue(f, trace, closed):
+    """Return the reason a raw trajectory fails the single-cycle, retry or camera checks."""
+    if closed[0] or closed[-1] or np.count_nonzero(np.diff(closed)) != 2:
+        return "gripper_cycle"
+    if any(x.get("execution") == "failed" for x in trace):
+        return "retry"
+    for name in ["agentview_rgb", "wrist_rgb"]:
+        rgb = f["obs/" + name]
+        if len(rgb) != len(closed) or rgb[0].std() < 1 or np.array_equal(rgb[0], rgb[-1]):
+            return "camera"
+    return None

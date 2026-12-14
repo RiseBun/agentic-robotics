@@ -9,7 +9,7 @@ import h5py
 import numpy as np
 
 from .pipeline import write
-from .recording import validate_raw
+from .recording import quality_issue, validate_raw
 
 
 def read(p):
@@ -74,14 +74,9 @@ def inspect(root, row, trial=None):
         closed = actions[:,7] < 0.5
         flips = int(np.count_nonzero(np.diff(closed)))
         result.update(flips=flips, steps=len(ticks))
-        if flips != 2 or closed[0] or closed[-1]:
-            return dict(result, reason="gripper_cycle")
-        if any(x.get("execution") == "failed" for x in ep["trace"]):
-            return dict(result, reason="retry")
-        for name in ["agentview_rgb","wrist_rgb"]:
-            rgb = f["obs/"+name]
-            if len(rgb) != len(ticks) or rgb[0].std() < 1 or np.array_equal(rgb[0],rgb[-1]):
-                return dict(result, reason="camera")
+        reason = quality_issue(f, ep["trace"], closed)
+        if reason:
+            return dict(result, reason=reason)
     return dict(result, reason="accepted", arm=str(arm))
 
 
