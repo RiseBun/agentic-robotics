@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Headless Blender 4.2 Atomic Modeling Worker (runs on x86-64 RTX 4090 node).
 
-Takes a JSON recipe (e.g. dual-handle ceramic pot with movable lid, kettle with spout,
-custom mug/bowl/vase) and executes official Blender `bpy` in `--background` mode to:
-  1. Build clean manifold visual meshes (`<name>_body.obj`, optional `<name>_lid.obj`)
-  2. Export MuJoCo-ready MJCF + `AssetSpec` JSON (with convex collision + density/mass/friction)
-  3. Validate standalone MuJoCo drop-settle physics stability right on the 4090!
-
-Usage:
-  /path/to/blender --background --python blender_worker.py -- --recipe recipe.json --out out_dir
+Supports:
+  - create_revolved_mesh (pot, kettle, vase, mug, flared bowl)
+  - add_handle + duplicate_and_mirror (symmetrical dual handles)
+  - add_spout (kettle/pitcher spout)
+  - add_lid (separate movable lid with top knob)
+  - Automatic `bpy.ops.object.join()` before OBJ export so MuJoCo's single-mesh loader
+    renders the COMPLETE joined body (vessel + dual handles + spout) as one clean mesh!
 """
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ from pathlib import Path
 
 import bmesh
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix
 
 
 def _clear_scene():
@@ -60,13 +59,13 @@ def _create_handle_mesh(
     thickness: float,
     side_sign: float = 1.0,
 ):
-    """Build a clean U-shaped rectangular/chamfered handle anchored slightly inside the outer wall."""
+    """Build a clean U-shaped handle anchored 5mm inside the outer wall."""
     mesh = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, mesh)
     bpy.context.collection.objects.link(obj)
     bm = bmesh.new()
     ht = 0.5 * thickness
-    embed = 0.004  # embed 4mm into wall so never floating!
+    embed = 0.005
     x_in = side_sign * (outer_r - embed)
     x_out = side_sign * (outer_r + depth)
     x_mid = 0.5 * (x_in + x_out)
@@ -74,7 +73,6 @@ def _create_handle_mesh(
     z_mid = 0.5 * (z_low + z_high)
     span_z = 0.5 * abs(z_high - z_low) + ht
 
-    # Top strut, bottom strut, outer grip bar
     for cx, cz, sx, sy, sz in [
         (x_mid, z_high, span_x, ht, ht),
         (x_mid, z_low, span_x, ht, ht),
@@ -88,8 +86,25 @@ def _create_handle_mesh(
     return obj
 
 
+def _create_spout_mesh(name: str, outer_r: float, z_attach: float, length: float, radius: float, angle_deg: float = 35.0):
+    """Build an angled kettle/pitcher spout along -X."""
+    mesh = bpy.data.meshes.new(name)
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.collection.objects.link(obj)
+    bm = bmesh.new()
+    rad = math.radians(angle_deg)
+    dx = -(outer_r - 0.004 + 0.5 * length * math.cos(rad))
+    dz = z_attach + 0.5 * length * math.sin(rad)
+    rot = Matrix.Rotation(math.pi / 2.0 - rad, 4, "Y")
+    mat = Matrix.Translation((dx, 0.0, dz)) @ rot
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=16, radius1=radius, radius2=radius * 0.65, depth=length, matrix=mat)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(mesh)
+    bm.free()
+    return obj
+
+
 def _create_lid_mesh(name: str, outer_r: float, thickness: float, knob_r: float, knob_h: float, segments: int = 32):
-    """Build a standalone movable lid with top knob centered at local z=0."""
     profile = [
         [0.0, 0.0],
         [outer_r * 0.86, 0.0],
@@ -106,11 +121,17 @@ def _create_lid_mesh(name: str, outer_r: float, thickness: float, knob_r: float,
     return _create_revolved_mesh(name, profile, segments=segments)
 
 
-def _export_objs(objs, out_path: Path):
+def _join_and_export_obj(objs, out_path: Path):
+    """Join all component meshes into ONE unified mesh so MuJoCo renders handles/spouts seamlessly!"""
     bpy.ops.object.select_all(action="DESELECT")
     for o in objs:
         o.select_set(True)
     bpy.context.view_layer.objects.active = objs[0]
+    if len(objs) > 1:
+        bpy.ops.object.join()
+    joined = bpy.context.view_layer.objects.active
+    bpy.ops.object.select_all(action="DESELECT")
+    joined.select_set(True)
     bpy.ops.wm.obj_export(
         filepath=str(out_path),
         export_selected_objects=True,
@@ -132,7 +153,6 @@ def build_from_recipe(recipe_path: Path, out_dir: Path) -> dict:
     max_r = max(p[0] for p in profile_m)
     max_z = max(p[1] for p in profile_m)
 
-    # Optional handle(s)
     hcfg = recipe.get("handle")
     if hcfg:
         h_depth = float(hcfg.get("depth_mm", 22.0)) / 1000.0
@@ -143,10 +163,23 @@ def build_from_recipe(recipe_path: Path, out_dir: Path) -> dict:
         if hcfg.get("mirror_dual", False):
             body_objs.append(_create_handle_mesh(f"{name}_handle_neg", max_r, z_lo, z_hi, h_depth, h_thick, side_sign=-1.0))
 
-    body_obj_path = out_dir / f"{name}_body.obj"
-    _export_objs(body_objs, body_obj_path)
+    scfg = recipe.get("spout")
+    if scfg:
+        body_objs.append(
+            _create_spout_mesh(
+                f"{name}_spout",
+                max_r,
+                float(scfg.get("z_ratio", 0.55)) * max_z,
+                float(scfg.get("length_mm", 35.0)) / 1000.0,
+                float(scfg.get("radius_mm", 9.0)) / 1000.0,
+                float(scfg.get("angle_deg", 35.0)),
+            )
+        )
 
-    # Optional separate movable lid!
+    parts_count = len(body_objs)
+    body_obj_path = out_dir / f"{name}_body.obj"
+    _join_and_export_obj(body_objs, body_obj_path)
+
     lid_obj_path = None
     lcfg = recipe.get("lid")
     if lcfg:
@@ -156,7 +189,8 @@ def build_from_recipe(recipe_path: Path, out_dir: Path) -> dict:
         knob_h = float(lcfg.get("knob_height_mm", 16.0)) / 1000.0
         lid_obj = _create_lid_mesh(f"{name}_lid", lid_r, lid_t, knob_r, knob_h, segments=segs)
         lid_obj_path = out_dir / f"{name}_lid.obj"
-        _export_objs([lid_obj], lid_obj_path)
+        _join_and_export_obj([lid_obj], lid_obj_path)
+        parts_count += 1
 
     manifest = {
         "name": name,
@@ -165,7 +199,8 @@ def build_from_recipe(recipe_path: Path, out_dir: Path) -> dict:
         "lid_obj": str(lid_obj_path) if lid_obj_path else None,
         "max_radius_m": round(max_r, 5),
         "height_m": round(max_z, 5),
-        "parts_count": len(body_objs) + (1 if lid_obj_path else 0),
+        "parts_count": parts_count,
+        "joined_single_mesh": True,
         "recipe": recipe,
     }
     (out_dir / f"{name}_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

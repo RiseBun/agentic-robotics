@@ -125,3 +125,127 @@ def create_revolved_asset(
         affordance={"grasp_modes": ["rim_grasp"], "hollow_cavity": True},
         provenance={"generator": "blender_bridge.create_revolved_asset", "backend": backend_used, "recipe": str(recipe_path)},
     )
+
+
+DEFAULT_QZ_HOST = "qz-host"
+DEFAULT_4090_JOB_ID = "job-a1fbb3ee-a86a-4b3c-8c29-27c862917c61"
+DEFAULT_4090_BLENDER_DIR = "/inspire/hdd/project/natural-physical-feedback/rssx26043/eua-blender"
+
+
+def compile_blender_bundle_to_assetspecs(
+    bundle_dir: str | Path,
+    *,
+    name: str,
+    visual_name: str,
+    material: str = "ceramic",
+    color_rgba: tuple[float, ...] = (0.16, 0.42, 0.82, 1.0),
+) -> list[AssetSpec]:
+    """Convert exported Blender OBJ files (`<name>_body.obj` and optional `<name>_lid.obj`)
+    into validated, robosuite-compatible MuJoCo MJCFs and `AssetSpec` objects."""
+    out = Path(bundle_dir).resolve()
+    tex_path = _resolve_tex(material)
+    density = MATERIAL_DENSITY_KG_M3.get(material, 2300.0)
+    fric = MATERIAL_FRICTION.get(material, [0.75, 0.005, 0.0001])
+    fric_str = " ".join(str(x) for x in fric)
+    rgba_str = _format_rgba(color_rgba)
+    specs: list[AssetSpec] = []
+
+    for suffix, role_label, grasp_modes in [
+        ("body", visual_name, ["handle_grasp", "rim_grasp"]),
+        ("lid", f"{visual_name} lid", ["knob_grasp"]),
+    ]:
+        obj_p = out / f"{name}_{suffix}.obj"
+        if not obj_p.exists():
+            continue
+        loaded = trimesh.load(str(obj_p), force="mesh")
+        lo, hi = loaded.bounds[0].tolist(), loaded.bounds[1].tolist()
+        dims = [hi[i] - lo[i] for i in range(3)]
+        radius = float(np.linalg.norm(loaded.vertices[:, :2], axis=1).max())
+        hx = min(0.5 * dims[0], 0.5 * dims[1]) * 0.90
+        hz = 0.5 * dims[2] if suffix == "body" else min(0.010, 0.5 * dims[2])
+        asset_id = name if suffix == "body" else f"{name}_lid"
+        xml_p = out / f"{asset_id}.xml"
+        xml_p.write_text(
+            f"""<mujoco model="{asset_id}">
+  <asset>
+    <mesh name="{asset_id}_mesh" file="{obj_p}" scale="1 1 1"/>
+    <texture name="{asset_id}_tex" type="2d" file="{tex_path}"/>
+    <material name="{asset_id}_mat" texture="{asset_id}_tex" rgba="{rgba_str}" reflectance="0.15" shininess="0.40"/>
+  </asset>
+  <worldbody>
+    <body>
+      <body name="object">
+        <geom name="col" type="box" pos="0 0 {hz:.5f}" size="{hx:.5f} {hx:.5f} {hz:.5f}" group="0" friction="{fric_str}" density="{density * 0.38:.1f}" rgba="0.8 0.8 0.8 0"/>
+        <geom name="vis" type="mesh" mesh="{asset_id}_mesh" group="1" contype="0" conaffinity="0" mass="0" material="{asset_id}_mat"/>
+      </body>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 -0.05" name="bottom_site"/>
+      <site rgba="0 0 0 0" size="0.005" pos="0 0 0.05" name="top_site"/>
+      <site rgba="0 0 0 0" size="0.005" pos="0.05 0 0" name="horizontal_radius_site"/>
+    </body>
+  </worldbody>
+</mujoco>
+""",
+            encoding="utf-8",
+        )
+        specs.append(
+            AssetSpec(
+                id=asset_id,
+                source="blender_4090",
+                role="graspable",
+                visual_name=role_label,
+                xml_path=str(xml_p),
+                bounds=[lo, hi],
+                radius=radius,
+                kitchen_mesh=True,
+                geometry={"primitive": f"blender_{suffix}", "dims_m": [round(x, 4) for x in dims]},
+                material={"name": material, "texture": tex_path, "rgba": list(color_rgba)},
+                dynamics={"density_kg_m3": density, "friction": fric},
+                affordance={"grasp_modes": grasp_modes, "hollow_cavity": True},
+                provenance={"generator": "blender_4.2.3_headless_4090", "obj_path": str(obj_p)},
+            )
+        )
+    return specs
+
+
+def build_asset_remote_4090(
+    recipe: dict[str, Any],
+    out_dir: str | Path,
+    *,
+    qz_host: str = DEFAULT_QZ_HOST,
+    job_id: str = DEFAULT_4090_JOB_ID,
+    remote_blender_dir: str = DEFAULT_4090_BLENDER_DIR,
+) -> list[AssetSpec]:
+    """Dispatch a Blender 4.2 modeling recipe to the remote x86-64 RTX 4090 node via `qzcli worker exec`
+    and pull back the generated OBJ bundle (zero reverse tunnel needed)."""
+    import base64
+    import io
+    import tarfile
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    name = recipe["name"]
+    recipe_b64 = base64.b64encode(json.dumps(recipe).encode("utf-8")).decode("ascii")
+    remote_script = (
+        f"set -e; BASE={remote_blender_dir}; OUT=$BASE/outputs/{name}; mkdir -p $OUT; "
+        f"echo {recipe_b64} | base64 -d > $OUT/recipe.json; "
+        f"$BASE/blender/blender --background --python $BASE/blender_worker.py -- --recipe $OUT/recipe.json --out $OUT >/dev/null; "
+        f"echo BEGIN_B64; tar -czf - -C $BASE/outputs {name} | base64 -w0; echo; echo END_B64"
+    )
+    remote_b64 = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+    cmd = f'~/.local/bin/qzcli worker exec {job_id} "echo {remote_b64} | base64 -d | bash"'
+    res = subprocess.run(["ssh", "-o", "ServerAliveInterval=30", qz_host, cmd], capture_output=True, text=True, check=True)
+    txt = res.stdout.replace("\r", "")
+    s = txt.index("BEGIN_B64") + len("BEGIN_B64")
+    e = txt.index("END_B64", s)
+    tar_bytes = base64.b64decode("".join(txt[s:e].split()))
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tf:
+        tf.extractall(out)
+
+    rgba = tuple(float(v) for v in recipe.get("color_rgb", [0.16, 0.42, 0.82])[:3]) + (1.0,)
+    return compile_blender_bundle_to_assetspecs(
+        out / name,
+        name=name,
+        visual_name=recipe.get("visual_name", name.replace("_", " ")),
+        material=recipe.get("material", "ceramic"),
+        color_rgba=rgba,
+    )
