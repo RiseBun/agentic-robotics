@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agentic Robotics Studio 鈥?Lightweight Viser 3D + FastAPI Web Console for EUA <-> RUA.
+"""Agentic Robotics Studio — Lightweight Viser 3D + FastAPI Web Console for EUA <-> RUA.
 
 Runs on Thor (0.0.0.0):
   - FastAPI Studio UI & REST API: http://<thor-ip>:8090
@@ -347,7 +347,7 @@ STUDIO_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
-<title>Agentic Robotics Studio 鈥?EUA &lt;-&gt; RUA</title>
+<title>Agentic Robotics Studio — EUA &lt;-&gt; RUA</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { background: #0f1117; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
@@ -390,23 +390,23 @@ STUDIO_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand"><span class="dot"></span> Agentic Robotics Studio <span style="color:#8b949e;font-weight:400;">| EUA 鈫?RUA on Thor</span></div>
+  <div class="brand"><span class="dot"></span> Agentic Robotics Studio <span style="color:#8b949e;font-weight:400;">| EUA ↔ RUA on Thor</span></div>
   <div style="display:flex;gap:10px;align-items:center;">
-    <a id="viserLink" href="#" target="_blank" style="color:#58a6ff;font-size:12px;text-decoration:none;">鈫?鐙珛鍏ㄥ睆鎵撳紑 Viser 3D</a>
+    <a id="viserLink" href="#" target="_blank" style="color:#58a6ff;font-size:12px;text-decoration:none;">↗ 独立全屏打开 Viser 3D</a>
     <span id="statusBadge" class="badge">IDLE</span>
   </div>
 </header>
 <div class="main">
   <div class="left">
     <div class="tabs">
-      <div class="tab active" onclick="switchTab('viser', this)">馃寪 瀹炴椂 3D 浜や簰瑙嗙獥 (Viser)</div>
-      <div class="tab" onclick="switchTab('cams', this)">馃摲 鐪熷疄 MuJoCo RGB 瑙傛祴 (AgentView + Wrist)</div>
+      <div class="tab active" onclick="switchTab('viser', this)">🌐 实时 3D 交互视窗 (Viser)</div>
+      <div class="tab" onclick="switchTab('cams', this)">📷 真实 MuJoCo RGB 观测 (AgentView + Wrist)</div>
     </div>
     <div class="viewport">
       <iframe id="viserFrame" src=""></iframe>
       <div id="camsPane" class="cams">
-        <div class="cam-card"><div style="font-size:12px;color:#8b949e;">agentview (鍏ㄥ眬璁粌瑙嗚)</div><img id="imgOv" src=""/></div>
-        <div class="cam-card"><div style="font-size:12px;color:#8b949e;">robot0_eye_in_hand (鑵曢儴瑙嗚)</div><img id="imgWr" src=""/></div>
+        <div class="cam-card"><div style="font-size:12px;color:#8b949e;">agentview (全局训练视角)</div><img id="imgOv" src=""/></div>
+        <div class="cam-card"><div style="font-size:12px;color:#8b949e;">robot0_eye_in_hand (腕部视角)</div><img id="imgWr" src=""/></div>
       </div>
     </div>
     <div class="statusbar">
@@ -418,43 +418,43 @@ STUDIO_HTML = """<!DOCTYPE html>
   </div>
   <div class="right">
     <div class="card">
-      <h3>1. EUA 鑷劧璇█鍦烘櫙涓庣珛浣撶粨鏋勮璁?(鏈湴 Qwen 27B)</h3>
+      <h3>1. EUA 自然语言场景与立体结构设计 (本地 Qwen 27B)</h3>
       <div class="row" style="margin-top:0;margin-bottom:6px;">
-        <button class="chip" onclick="setPreset(0)">鍙屽眰鏈ㄦ灦+鎶藉眽鏌?榛戠</button>
-        <button class="chip" onclick="setPreset(1)">绾㈤噾灞炵綈+榛勮壊鏈ㄦ墭鐩?/button>
-        <button class="chip" onclick="setPreset(2)">闅滅闅旀澘+缁块櫠鐡锋澂</button>
+        <button class="chip" onclick="setPreset(0)">双层木架+抽屉柜+黑碗</button>
+        <button class="chip" onclick="setPreset(1)">红金属罐+黄色木托盘</button>
+        <button class="chip" onclick="setPreset(2)">障碍隔板+绿陶瓷杯</button>
       </div>
       <textarea id="promptInput">Design a non-flat 3D kitchen workspace: add a two-tier wooden shelf (create_shelf, name='kitchen_shelf') at world_xy=[0.24, 0.28], yaw_rad=0.0, and an articulated wooden drawer cabinet (create_drawer_cabinet, name='drawer_cab') at world_xy=[0.24, -0.28], yaw_rad=0.0. Use LIBERO 'akita_black_bowl' as target_id, 'plate' as destination_id with relation='on', plus a green ceramic mug.</textarea>
       <div class="row">
         <label style="font-size:12px;">DR Level:</label>
         <select id="drLevel">
-          <option value="0">L0 鍥哄畾鍩哄噯</option>
-          <option value="1">L1 绌洪棿甯冨眬</option>
-          <option value="2">L2 瑙嗚鏉愯川</option>
-          <option value="3">L3 鍑犱綍鍙樺舰</option>
-          <option value="4" selected>L4 鐗╃悊+绾犲亸</option>
-          <option value="5">L5 缁煎悎OOD</option>
+          <option value="0">L0 固定基准</option>
+          <option value="1">L1 空间布局</option>
+          <option value="2">L2 视觉材质</option>
+          <option value="3">L3 几何变形</option>
+          <option value="4" selected>L4 物理+纠偏</option>
+          <option value="5">L5 综合OOD</option>
         </select>
         <label style="font-size:12px;">Seed:</label>
         <input id="seedInput" type="number" value="15" min="1" max="999" style="width:64px;"/>
-        <button id="btnEua" onclick="runEua()">鉁?EUA 鐢熸垚骞剁墿鐞嗛獙鏀?/button>
+        <button id="btnEua" onclick="runEua()">✨ EUA 生成并物理验收</button>
       </div>
     </div>
 
     <div class="card">
-      <h3>2. 涓€閿Е鍙?RUA 鎵ц &amp; 鐗╃悊鍙嶄簨瀹炲綊鍥?/h3>
+      <h3>2. 一键触发 RUA 执行 &amp; 物理反事实归因</h3>
       <div class="row" style="margin-top:0;">
-        <button id="btnRua" class="sec" onclick="postAction('/api/run/rua')">鈻?杩愯 RUA v3 (闆剁湡鍊?</button>
-        <button id="btnTeacher" onclick="postAction('/api/run/teacher')">鈿?蹇€熸暀甯堟姄鍙?(~10s)</button>
-        <button id="btnCf" class="warn" onclick="postAction('/api/run/counterfactual')">馃敩 5缁村弽浜嬪疄褰掑洜</button>
+        <button id="btnRua" class="sec" onclick="postAction('/api/run/rua')">▶ 运行 RUA v3 (零真值)</button>
+        <button id="btnTeacher" onclick="postAction('/api/run/teacher')">⚡ 快速教师抓取 (~10s)</button>
+        <button id="btnCf" class="warn" onclick="postAction('/api/run/counterfactual')">🔬 5维反事实归因</button>
       </div>
-      <div id="outcomeBox" style="margin-top:10px;font-size:12px;color:#c9d1d9;">灏氭湭鎵ц</div>
+      <div id="outcomeBox" style="margin-top:10px;font-size:12px;color:#c9d1d9;">尚未执行</div>
       <div id="cfBox" style="margin-top:8px;"></div>
     </div>
 
     <div class="card" style="flex:1;display:flex;flex-direction:column;">
-      <h3>3. 瀹炴椂绯荤粺鏃ュ織 (EUA Physics Critic / RUA / Verifier)</h3>
-      <div id="logBox" class="logbox">杩炴帴 Thor 涓?..</div>
+      <h3>3. 实时系统日志 (EUA Physics Critic / RUA / Verifier)</h3>
+      <div id="logBox" class="logbox">连接 Thor 中...</div>
     </div>
   </div>
 </div>
@@ -521,11 +521,11 @@ async function poll(){
       const o = s.teacher_outcome;
       outHtml += `<div><b>Fast Teacher:</b> <span class="${o.offline_success?'ok':'bad'}">${o.offline_success?'PASS':'FAIL'}</span> | steps=${o.steps} | ${o.wall_sec}s</div>`;
     }
-    document.getElementById('outcomeBox').innerHTML = outHtml || '<span style="color:#8b949e;">鐐瑰嚮涓婃柟鎸夐挳鍦ㄥ綋鍓?3D 鍦烘櫙涓婃墽琛?RUA 鎴栧弽浜嬪疄褰掑洜</span>';
+    document.getElementById('outcomeBox').innerHTML = outHtml || '<span style="color:#8b949e;">点击上方按钮在当前 3D 场景上执行 RUA 或反事实归因</span>';
     if(s.counterfactual){
       const cf = s.counterfactual;
       let rows = (cf.interventions||[]).map(x => `<tr><td>${x.factor}</td><td>${x.intervention}</td><td>${(x.fork_success_rate*100).toFixed(0)}%</td><td class="${x.causal_effect_delta>0?'ok':''}">+${(x.causal_effect_delta*100).toFixed(0)}%</td></tr>`).join('');
-      document.getElementById('cfBox').innerHTML = `<div style="font-size:12px;"><b>涓诲鍥犳灉鍥犲瓙:</b> <span class="ok">${cf.dominant_causal_factor}</span></div><table><tr><th>骞查鍥犲瓙</th><th>鐗╃悊骞查</th><th>鍒嗗弶SR</th><th>螖P</th></tr>${rows}</table>`;
+      document.getElementById('cfBox').innerHTML = `<div style="font-size:12px;"><b>主导因果因子:</b> <span class="ok">${cf.dominant_causal_factor}</span></div><table><tr><th>干预因子</th><th>物理干预</th><th>分叉SR</th><th>ΔP</th></tr>${rows}</table>`;
     } else {
       document.getElementById('cfBox').innerHTML = '';
     }
