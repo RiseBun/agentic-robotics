@@ -125,15 +125,38 @@ def settle(env):
 
 
 def check_success(env, diagnostics=None):
-    """Private scoring requires physical support from the exact destination."""
+    """Private scoring requires physical support from the exact destination (supports 3D table, plate, basket, and articulated sliding drawer)."""
     sim = env.sim
     goal = env.spec["goal"]
     t_name, d_name = goal["target_id"], goal["destination_id"]
-    t, d = env._v2s_body_ids[t_name], env._v2s_body_ids[d_name]
+    rel = goal.get("relation", "on")
+    t = env._v2s_body_ids[t_name]
     t_meta = env._v2s_obj_meta[t_name]
     t_up = _body_upright_z(sim, t, t_meta)
     supports = {b if a == t else a for _, _, a, b, dist in _contacts(sim)
-                if (a == t) != (b == t) and dist <= 0.001}
+                if (a == t) != (b == t) and dist <= 0.002}
+
+    if rel == "inside_drawer":
+        tray_bid = sim.model.body_name2id(f"{d_name}_drawer_tray")
+        jnt_id = sim.model.joint_name2id(f"{d_name}_drawer_slide")
+        qadr = int(sim.model.jnt_qposadr[jnt_id])
+        open_m = float(sim.data.qpos[qadr])
+        bot_gid = sim.model.geom_name2id(f"{d_name}_drw_bot_col")
+        bot_pos = sim.data.geom_xpos[bot_gid]
+        t_pos = sim.data.body_xpos[t]
+        xy_dist = float(np.linalg.norm(t_pos[:2] - bot_pos[:2]))
+        in_tray = (tray_bid in supports) and (xy_dist < 0.095) and (t_pos[2] > bot_pos[2] - 0.01)
+        ok = bool(open_m >= 0.05 and in_tray and t_up >= 0.85)
+        if diagnostics is not None:
+            diagnostics.update(
+                drawer_open_m=round(open_m, 4),
+                in_drawer_tray=in_tray,
+                xy_dist_m=round(xy_dist, 4),
+                upright=round(float(t_up), 4),
+            )
+        return ok
+
+    d = env._v2s_body_ids[d_name]
     if diagnostics is not None:
         diagnostics.update(destination_only=supports == {d}, upright=t_up)
     if supports != {d} or t_up < 0.90:

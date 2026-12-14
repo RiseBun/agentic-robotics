@@ -158,7 +158,7 @@ def generate_episode(
         spec_path,
         camera_width=camera_render_size,
         camera_height=camera_render_size,
-        horizon=900,
+        horizon=1800,
     )
     try:
         obs = adapter.reset("scene_factory:0", seed=seed)
@@ -178,21 +178,31 @@ def generate_episode(
         goal = spec["goal"]
         t_id, d_id, rel = goal["target_id"], goal["destination_id"], goal["relation"]
         t_body = env._v2s_body_ids[t_id]
-        d_body = env._v2s_body_ids[d_id]
         t_meta = env._v2s_obj_meta[t_id]
-        d_meta = env._v2s_obj_meta[d_id]
-
         t_pos = sim.data.body_xpos[t_body].copy()
-        d_pos = sim.data.body_xpos[d_body].copy()
         t_lo, t_hi = np.asarray(t_meta["bounds"][0]), np.asarray(t_meta["bounds"][1])
-        d_lo, d_hi = np.asarray(d_meta["bounds"][0]), np.asarray(d_meta["bounds"][1])
         t_dims = t_hi - t_lo
-        d_dims = d_hi - d_lo
         table_z = float(env.table_offset[2])
+        # Use actual 3D world base Z of target (supports table_top, shelf level_1/level_2, cabinet_top!)
+        t_base_z = float(t_pos[2] + t_lo[2])
+
+        is_drawer_dest = (rel == "inside_drawer")
+        if is_drawer_dest:
+            d_body = sim.model.body_name2id(f"{d_id}_drawer_tray")
+            d_pos = sim.data.body_xpos[d_body].copy()
+            d_dims = np.array([0.22, 0.18, 0.14], dtype=np.float64)
+            d_base_z = table_z
+        else:
+            d_body = env._v2s_body_ids[d_id]
+            d_meta = env._v2s_obj_meta[d_id]
+            d_pos = sim.data.body_xpos[d_body].copy()
+            d_lo, d_hi = np.asarray(d_meta["bounds"][0]), np.asarray(d_meta["bounds"][1])
+            d_dims = d_hi - d_lo
+            d_base_z = float(d_pos[2] + d_lo[2])
 
         # Determine center grasp vs rim grasp (Panda max jaw opening is ~0.08m)
         min_xy = float(min(t_dims[0], t_dims[1]))
-        is_rim_grasp = min_xy > 0.074
+        is_rim_grasp = (min_xy > 0.074) or ("mug" in t_id and min_xy > 0.068)
         grasp_offset_xy = np.zeros(2, dtype=np.float64)
         if is_rim_grasp:
             # For wide bowls/mugs, grasp the rim wall along -X with fingers straddling the rim
@@ -202,7 +212,7 @@ def generate_episode(
                 rim_r = 0.72 * float(t_meta["radius"])
             grasp_offset_xy = np.array([-rim_r, 0.0], dtype=np.float64)
             grasp_yaw = 0.0  # fingers open along world X, straddling the -X rim wall
-            grasp_z = table_z + max(0.018, float(t_dims[2]) * 0.48)
+            grasp_z = t_base_z + max(0.018, float(t_dims[2]) * 0.48)
         else:
             # Align finger opening (local Y = world X at yaw=0) with object narrowest axis
             obj_yaw = float(t_meta.get("yaw_rad", 0.0))
@@ -212,10 +222,10 @@ def generate_episode(
             while grasp_yaw < -math.pi / 2.0:
                 grasp_yaw += math.pi
             # Flat boxes (butter/cream_cheese ~1.8cm tall) need low grasp_z (~8mm above table)
-            grasp_z = table_z + float(np.clip(t_dims[2] * 0.45, 0.007, max(0.009, t_dims[2] - 0.014)))
+            grasp_z = t_base_z + float(np.clip(t_dims[2] * 0.45, 0.007, max(0.009, t_dims[2] - 0.014)))
 
-        t_top_z = table_z + float(t_dims[2])
-        d_top_z = table_z + float(d_dims[2])
+        t_top_z = t_base_z + float(t_dims[2])
+        d_top_z = d_base_z + float(d_dims[2])
         grasp_xy = t_pos[:2] + grasp_offset_xy
         place_xy = d_pos[:2] + (0.85 * grasp_offset_xy if is_rim_grasp else grasp_offset_xy)
         if rel == "inside":
@@ -223,8 +233,8 @@ def generate_episode(
             place_z = table_z + 0.085
             transit_z = max(t_top_z, d_top_z) + 0.145
         else:
-            grasp_h = max(0.012, grasp_z - table_z)
-            place_z = table_z + float(d_dims[2]) + grasp_h + 0.005
+            grasp_h = max(0.012, grasp_z - t_base_z)
+            place_z = d_base_z + float(d_dims[2]) + grasp_h + 0.005
             transit_z = max(t_top_z, d_top_z) + float(prof["lift_clearance_m"])
 
         rot_grasp = _top_down_rot(grasp_yaw)
@@ -312,6 +322,30 @@ def generate_episode(
 
         # Open gripper cleanly at start (2 ticks)
         _hold(1.0, 2)
+
+        # Phase 0 (Articulated Drawer Primitive): Grasp handle and pull sliding drawer open!
+        if is_drawer_dest:
+            handle_gid = sim.model.geom_name2id(f"{d_id}_drw_handle_col")
+            bot_gid = sim.model.geom_name2id(f"{d_id}_drw_bot_col")
+            handle_pos = sim.data.geom_xpos[handle_gid].copy()
+            handle_mat = sim.data.geom_xmat[handle_gid].reshape(3, 3)
+            # Drawer slides along local -Y of the cabinet; fingers straddle the 16mm handle bar along local Y
+            pull_dir = -handle_mat[:, 1]
+            pull_dir = pull_dir / max(1e-6, float(np.linalg.norm(pull_dir)))
+            cab_yaw = math.atan2(float(handle_mat[1, 0]), float(handle_mat[0, 0]))
+            rot_handle = _top_down_rot(cab_yaw + math.pi / 2.0)
+            _move_to(handle_pos + np.array([0.0, 0.0, 0.085]), rot_handle, 1.0, max_steps=160, pos_tol=0.008)
+            _move_to(handle_pos + np.array([0.0, 0.0, 0.002]), rot_handle, 1.0, max_steps=80, pos_tol=0.006)
+            _hold(0.0, 12)
+            _move_to(handle_pos + pull_dir * 0.105 + np.array([0.0, 0.0, 0.002]), rot_handle, 0.0, max_steps=140, pos_tol=0.008)
+            _hold(1.0, 8)
+            _move_to(handle_pos + pull_dir * 0.105 + np.array([0.0, 0.0, 0.12]), rot_handle, 1.0, max_steps=80, pos_tol=0.012)
+            # Update destination placement coordinates to the newly opened drawer tray!
+            drw_bot = sim.data.geom_xpos[bot_gid].copy()
+            place_xy = drw_bot[:2] + pull_dir[:2] * 0.025
+            grasp_h = max(0.012, grasp_z - t_base_z)
+            place_z = float(drw_bot[2]) + grasp_h + 0.028
+            transit_z = max(t_top_z, d_top_z) + 0.11
 
         # Phase 1: Pre-grasp approach (+ optional Perturbation-Recovery Injection!)
         has_recovery = rng.random() < float(recovery_prob)

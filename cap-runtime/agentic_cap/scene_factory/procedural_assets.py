@@ -701,10 +701,10 @@ def create_drawer_cabinet(
         ("drw_front", 0.0, -dhy, dz0 + 0.5 * dh, dhx, 0.005, 0.5 * dh),
         ("drw_l", -(dhx - 0.004), 0.0, dz0 + 0.5 * dh, 0.004, dhy, 0.5 * dh),
         ("drw_r", (dhx - 0.004), 0.0, dz0 + 0.5 * dh, 0.004, dhy, 0.5 * dh),
-        ("drw_handle", 0.0, -(dhy + 0.018), dz0 + 0.5 * dh, 0.032, 0.008, 0.008),
+        ("drw_handle", 0.0, -(dhy + 0.052), dz0 + 0.65 * dh, 0.012, 0.016, 0.016),
     ]
     drw_xml = [f'        <body name="drawer_tray" pos="0 0 0">']
-    drw_xml.append(f'          <joint name="drawer_slide" type="slide" axis="0 -1 0" limited="true" range="0 {slide_range}" damping="6.0" frictionloss="0.5"/>')
+    drw_xml.append(f'          <joint name="drawer_slide" type="slide" axis="0 -1 0" limited="true" range="0 {slide_range}" damping="0.8" frictionloss="0.05"/>')
     for pname, px, py, pz, sx, sy, sz in drawer_parts:
         h_mat = f'rgba="0.85 0.72 0.25 1"' if pname == "drw_handle" else f'material="{mat_name}"'
         drw_xml.append(
