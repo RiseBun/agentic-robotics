@@ -132,6 +132,167 @@ DEFAULT_4090_JOB_ID = "job-a1fbb3ee-a86a-4b3c-8c29-27c862917c61"
 DEFAULT_4090_BLENDER_DIR = "/inspire/hdd/project/natural-physical-feedback/rssx26043/eua-blender"
 
 
+
+def _build_vessel_collision_geoms(
+    recipe: dict[str, Any] | None,
+    dims: list[float],
+    fric_str: str,
+    density: float,
+) -> tuple[list[str], dict[str, Any]]:
+    """Build true hollow segmented convex collision walls + base + dedicated handle/spout collision boxes
+    matching `blender_worker.py` geometry to the millimeter."""
+    import math
+
+    geoms: list[str] = []
+    meta: dict[str, Any] = {"hollow_cavity": True}
+
+    if recipe and recipe.get("profile_rz_mm"):
+        prof = [[float(r) / 1000.0, float(z) / 1000.0] for r, z in recipe["profile_rz_mm"]]
+        max_r = max(p[0] for p in prof)
+        max_z = max(p[1] for p in prof)
+        # Estimate inner floor height from profile points near r == 0 with z > 0
+        inner_floor_pts = [p[1] for p in prof if p[0] <= 0.002 and p[1] > 0.001]
+        z_floor = min(inner_floor_pts) if inner_floor_pts else max(0.006, max_z * 0.10)
+        z_floor = min(max(z_floor, 0.005), max_z * 0.25)
+
+        # Estimate base radius and wall thickness from profile
+        base_pts = [p[0] for p in prof if p[1] <= 0.002 and p[0] > 0.005]
+        base_r = max(base_pts) if base_pts else max_r * 0.85
+        # Split profile into outer (ascending z) and inner (descending z) if closed cavity profile
+        peak_idx = max(range(len(prof)), key=lambda i: prof[i][1])
+        outer_pts = [p for p in prof[: peak_idx + 1] if p[1] >= z_floor * 0.5]
+        inner_pts = [p for p in prof[peak_idx:] if p[1] >= z_floor * 0.8 and p[0] > 0.005]
+        if outer_pts and inner_pts:
+            avg_out = sum(p[0] for p in outer_pts) / len(outer_pts)
+            avg_in = sum(p[0] for p in inner_pts) / len(inner_pts)
+            wall_t = min(max(avg_out - avg_in, 0.004), 0.012)
+            r_mid = 0.5 * (avg_out + avg_in)
+        else:
+            wall_t = 0.005
+            r_mid = max_r - 0.5 * wall_t
+    else:
+        max_r = 0.5 * min(dims[0], dims[1])
+        max_z = dims[2]
+        z_floor = max(0.006, max_z * 0.10)
+        base_r = max_r * 0.88
+        wall_t = 0.005
+        r_mid = max_r - 0.5 * wall_t
+
+    # 1) Solid flat base cylinder
+    geoms.append(
+        f'        <geom name="base_col" type="cylinder" pos="0 0 {0.5 * z_floor:.5f}" '
+        f'size="{base_r:.5f} {0.5 * z_floor:.5f}" group="0" friction="{fric_str}" '
+        f'density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+    )
+
+    # 2) Segmented convex hollow wall (16 segments, 2 vertical bands for curved vessels)
+    n_seg = 16
+    wall_h = max(0.010, max_z - z_floor)
+    half_t = 0.5 * wall_t
+    arc = 2.0 * math.pi * r_mid / n_seg
+    half_arc = 0.54 * arc
+    z_center = z_floor + 0.5 * wall_h
+    half_h = 0.5 * wall_h
+    for i in range(n_seg):
+        theta = 2.0 * math.pi * i / n_seg
+        cx, cy = r_mid * math.cos(theta), r_mid * math.sin(theta)
+        c, s = math.cos(theta / 2.0), math.sin(theta / 2.0)
+        geoms.append(
+            f'        <geom name="wall_{i}_col" type="box" pos="{cx:.5f} {cy:.5f} {z_center:.5f}" '
+            f'quat="{c:.6f} 0 0 {s:.6f}" size="{half_t:.5f} {half_arc:.5f} {half_h:.5f}" '
+            f'group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+        )
+
+    meta["cavity_floor_z_m"] = round(z_floor, 5)
+    meta["cavity_top_z_m"] = round(max_z, 5)
+    meta["cavity_inner_radius_m"] = round(max(0.005, r_mid - half_t), 5)
+
+    # 3) Dedicated handle collision boxes (exact match to blender_worker._create_handle_mesh)
+    handle_pts: list[list[float]] = []
+    hcfg = (recipe or {}).get("handle")
+    if hcfg:
+        h_depth = float(hcfg.get("depth_mm", 22.0)) / 1000.0
+        h_thick = float(hcfg.get("thickness_mm", 9.0)) / 1000.0
+        z_lo = float(hcfg.get("z_low_ratio", 0.35)) * max_z
+        z_hi = float(hcfg.get("z_high_ratio", 0.78)) * max_z
+        ht = 0.5 * h_thick
+        embed = 0.005
+        sides = [("pos", 1.0)]
+        if hcfg.get("mirror_dual", False):
+            sides.append(("neg", -1.0))
+        for tag, sgn in sides:
+            x_in = sgn * (max_r - embed)
+            x_out = sgn * (max_r + h_depth)
+            x_mid = 0.5 * (x_in + x_out)
+            span_x = 0.5 * abs(x_out - x_in)
+            z_mid = 0.5 * (z_lo + z_hi)
+            span_z = 0.5 * abs(z_hi - z_lo) + ht
+            for part, cx, cz, sx, sy, sz in [
+                ("top", x_mid, z_hi, span_x, ht, ht),
+                ("bot", x_mid, z_lo, span_x, ht, ht),
+                ("out", x_out, z_mid, ht, ht, span_z),
+            ]:
+                geoms.append(
+                    f'        <geom name="handle_{tag}_{part}_col" type="box" pos="{cx:.5f} 0 {cz:.5f}" '
+                    f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="0" friction="{fric_str}" '
+                    f'density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+                )
+            handle_pts.append([round(x_out, 5), 0.0, round(z_mid, 5)])
+    if handle_pts:
+        meta["handle_points_local"] = handle_pts
+
+    # 4) Dedicated spout collision box (if present)
+    scfg = (recipe or {}).get("spout")
+    if scfg:
+        rad = math.radians(float(scfg.get("angle_deg", 35.0)))
+        length = float(scfg.get("length_mm", 35.0)) / 1000.0
+        s_rad = float(scfg.get("radius_mm", 9.0)) / 1000.0
+        z_att = float(scfg.get("z_ratio", 0.55)) * max_z
+        dx = -(max_r - 0.004 + 0.5 * length * math.cos(rad))
+        dz = z_att + 0.5 * length * math.sin(rad)
+        rot_y = math.pi / 2.0 - rad
+        cy_q, sy_q = math.cos(rot_y / 2.0), math.sin(rot_y / 2.0)
+        geoms.append(
+            f'        <geom name="spout_col" type="cylinder" pos="{dx:.5f} 0 {dz:.5f}" '
+            f'quat="{cy_q:.6f} 0 {sy_q:.6f} 0" size="{s_rad * 0.85:.5f} {0.5 * length:.5f}" '
+            f'group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+        )
+        meta["spout_point_local"] = [round(dx, 5), 0.0, round(dz, 5)]
+
+    return geoms, meta
+
+
+def _build_lid_collision_geoms(
+    recipe: dict[str, Any] | None,
+    dims: list[float],
+    fric_str: str,
+    density: float,
+) -> tuple[list[str], dict[str, Any]]:
+    """Build accurate multi-cylinder collision geoms for lid rim plug, flange disc, and top knob."""
+    lcfg = (recipe or {}).get("lid") or {}
+    lid_r = float(lcfg.get("radius_mm", 0.5 * min(dims[0], dims[1]) * 1000.0)) / 1000.0
+    lid_t = float(lcfg.get("thickness_mm", 6.0)) / 1000.0
+    knob_r = float(lcfg.get("knob_radius_mm", 11.0)) / 1000.0
+    knob_h = float(lcfg.get("knob_height_mm", 16.0)) / 1000.0
+
+    geoms = [
+        f'        <geom name="lid_plug_col" type="cylinder" pos="0 0 {lid_t * 0.30:.5f}" '
+        f'size="{lid_r * 0.86:.5f} {lid_t * 0.30:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>',
+        f'        <geom name="lid_disc_col" type="cylinder" pos="0 0 {lid_t * 1.40:.5f}" '
+        f'size="{lid_r * 1.00:.5f} {lid_t * 0.80:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>',
+        f'        <geom name="knob_stem_col" type="cylinder" pos="0 0 {lid_t * 2.40 + knob_h * 0.30:.5f}" '
+        f'size="{knob_r * 0.48:.5f} {knob_h * 0.30:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>',
+        f'        <geom name="knob_top_col" type="cylinder" pos="0 0 {lid_t * 2.40 + knob_h * 0.80:.5f}" '
+        f'size="{knob_r:.5f} {knob_h * 0.22:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>',
+    ]
+    knob_z = lid_t * 2.40 + knob_h * 0.80
+    meta = {
+        "hollow_cavity": False,
+        "knob_point_local": [0.0, 0.0, round(knob_z, 5)],
+    }
+    return geoms, meta
+
+
 def compile_blender_bundle_to_assetspecs(
     bundle_dir: str | Path,
     *,
@@ -161,8 +322,17 @@ def compile_blender_bundle_to_assetspecs(
         lo, hi = loaded.bounds[0].tolist(), loaded.bounds[1].tolist()
         dims = [hi[i] - lo[i] for i in range(3)]
         radius = float(np.linalg.norm(loaded.vertices[:, :2], axis=1).max())
-        hx = min(0.5 * dims[0], 0.5 * dims[1]) * 0.90
-        hz = 0.5 * dims[2] if suffix == "body" else min(0.010, 0.5 * dims[2])
+        recipe_data: dict[str, Any] | None = None
+        for rpath in (out / "recipe.json", out / f"{name}_manifest.json"):
+            if rpath.exists():
+                raw = json.loads(rpath.read_text(encoding="utf-8"))
+                recipe_data = raw.get("recipe", raw)
+                break
+        if suffix == "body":
+            col_geoms, col_meta = _build_vessel_collision_geoms(recipe_data, dims, fric_str, density)
+        else:
+            col_geoms, col_meta = _build_lid_collision_geoms(recipe_data, dims, fric_str, density)
+        col_block = "\n".join(col_geoms)
         asset_id = name if suffix == "body" else f"{name}_lid"
         xml_p = out / f"{asset_id}.xml"
         xml_p.write_text(
@@ -175,7 +345,7 @@ def compile_blender_bundle_to_assetspecs(
   <worldbody>
     <body>
       <body name="object">
-        <geom name="col" type="box" pos="0 0 {hz:.5f}" size="{hx:.5f} {hx:.5f} {hz:.5f}" group="0" friction="{fric_str}" density="{density * 0.38:.1f}" rgba="0.8 0.8 0.8 0"/>
+{col_block}
         <geom name="vis" type="mesh" mesh="{asset_id}_mesh" group="1" contype="0" conaffinity="0" mass="0" material="{asset_id}_mat"/>
       </body>
       <site rgba="0 0 0 0" size="0.005" pos="0 0 -0.05" name="bottom_site"/>
@@ -187,6 +357,7 @@ def compile_blender_bundle_to_assetspecs(
 """,
             encoding="utf-8",
         )
+        aff = {"grasp_modes": grasp_modes, **col_meta}
         specs.append(
             AssetSpec(
                 id=asset_id,
@@ -197,10 +368,10 @@ def compile_blender_bundle_to_assetspecs(
                 bounds=[lo, hi],
                 radius=radius,
                 kitchen_mesh=True,
-                geometry={"primitive": f"blender_{suffix}", "dims_m": [round(x, 4) for x in dims]},
+                geometry={"primitive": f"blender_{suffix}", "dims_m": [round(x, 4) for x in dims], "collision_geoms": len(col_geoms)},
                 material={"name": material, "texture": tex_path, "rgba": list(color_rgba)},
                 dynamics={"density_kg_m3": density, "friction": fric},
-                affordance={"grasp_modes": grasp_modes, "hollow_cavity": True},
+                affordance=aff,
                 provenance={"generator": "blender_4.2.3_headless_4090", "obj_path": str(obj_p)},
             )
         )
