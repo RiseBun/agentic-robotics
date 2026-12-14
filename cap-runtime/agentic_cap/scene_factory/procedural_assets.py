@@ -514,3 +514,225 @@ def create_cylinder_can(
         affordance={"grasp_modes": ["center_grasp"], "hollow_cavity": False},
         provenance={"generator": "procedural_assets.create_cylinder_can", "convex_primitives": 2},
     )
+
+
+def create_shelf(
+    out_dir: str | Path,
+    *,
+    name: str = "proc_shelf",
+    visual_name: str = "two-tier wooden shelf",
+    width: float = 0.240,
+    depth: float = 0.140,
+    tier_height: float = 0.115,
+    wall_thickness: float = 0.012,
+    material: str = "wood",
+    color_rgba: tuple[float, ...] = (0.72, 0.52, 0.32, 1.0),
+    texture_name: str | None = None,
+) -> AssetSpec:
+    """Generate a non-flat 3D two-tier shelf fixture (side walls + back + middle & top decks)."""
+    width = float(np.clip(width, 0.16, 0.36))
+    depth = float(np.clip(depth, 0.10, 0.22))
+    tier_height = float(np.clip(tier_height, 0.08, 0.16))
+    wt = float(np.clip(wall_thickness, 0.008, 0.020))
+    total_h = tier_height * 2.0 + wt
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xml_path = out_dir / f"{name}.xml"
+
+    density = MATERIAL_DENSITY_KG_M3.get(material, 680.0)
+    fric = MATERIAL_FRICTION.get(material, [0.85, 0.005, 0.0001])
+    fric_str = " ".join(str(x) for x in fric)
+    mat_name = f"{name}_mat"
+
+    hx, hy = 0.5 * width, 0.5 * depth
+    hwt = 0.5 * wt
+    parts = [
+        ("leg_l", -(hx - hwt), 0.0, 0.5 * total_h, hwt, hy, 0.5 * total_h),
+        ("leg_r", (hx - hwt), 0.0, 0.5 * total_h, hwt, hy, 0.5 * total_h),
+        ("back", 0.0, (hy - hwt), 0.5 * total_h, hx - wt, hwt, 0.5 * total_h),
+        ("deck_mid", 0.0, 0.0, tier_height, hx - wt, hy, hwt),
+        ("deck_top", 0.0, 0.0, total_h - hwt, hx, hy, hwt),
+    ]
+    geoms = []
+    for pname, px, py, pz, sx, sy, sz in parts:
+        geoms.append(
+            f'        <geom name="{pname}_col" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+        )
+        geoms.append(
+            f'        <geom name="{pname}_vis" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="1" contype="0" conaffinity="0" mass="0" material="{mat_name}"/>'
+        )
+    xml_text = _wrap_mjcf(name, _resolve_tex(material, texture_name), _format_rgba(color_rgba), geoms)
+    xml_path.write_text(xml_text, encoding="utf-8")
+
+    return AssetSpec(
+        id=name,
+        source="procedural",
+        role="fixture",
+        visual_name=visual_name,
+        xml_path=str(xml_path),
+        bounds=[[-hx, -hy, 0.0], [hx, hy, total_h]],
+        radius=float(math.hypot(hx, hy)),
+        geometry={
+            "primitive": "procedural_shelf",
+            "width": width,
+            "depth": depth,
+            "tier_height": tier_height,
+            "total_height": total_h,
+            "support_surface_z": [round(tier_height + hwt, 4), round(total_h, 4)],
+        },
+        material={"name": material, "texture": _resolve_tex(material, texture_name), "rgba": list(color_rgba)},
+        dynamics={"density_kg_m3": density, "estimated_mass_kg": 1.8, "friction": fric, "static_fixture": True},
+        affordance={"supports_placement": True, "multi_tier": True},
+        provenance={"generator": "procedural_assets.create_shelf", "convex_primitives": 5},
+    )
+
+
+def create_partition_wall(
+    out_dir: str | Path,
+    *,
+    name: str = "proc_partition",
+    visual_name: str = "tabletop divider wall",
+    width: float = 0.220,
+    thickness: float = 0.018,
+    height: float = 0.110,
+    material: str = "wood",
+    color_rgba: tuple[float, ...] = (0.58, 0.42, 0.28, 1.0),
+    texture_name: str | None = None,
+) -> AssetSpec:
+    """Generate a static 3D obstacle/divider wall on the tabletop (forces obstacle-aware transit)."""
+    width = float(np.clip(width, 0.10, 0.38))
+    thickness = float(np.clip(thickness, 0.012, 0.040))
+    height = float(np.clip(height, 0.05, 0.16))
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xml_path = out_dir / f"{name}.xml"
+
+    density = MATERIAL_DENSITY_KG_M3.get(material, 680.0)
+    fric = MATERIAL_FRICTION.get(material, [0.85, 0.005, 0.0001])
+    fric_str = " ".join(str(x) for x in fric)
+    mat_name = f"{name}_mat"
+
+    hx, hy, hz = 0.5 * width, 0.5 * thickness, 0.5 * height
+    geoms = [
+        f'        <geom name="wall_col" type="box" pos="0 0 {hz:.5f}" size="{hx:.5f} {hy:.5f} {hz:.5f}" '
+        f'group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>',
+        f'        <geom name="wall_vis" type="box" pos="0 0 {hz:.5f}" size="{hx:.5f} {hy:.5f} {hz:.5f}" '
+        f'group="1" contype="0" conaffinity="0" mass="0" material="{mat_name}"/>',
+    ]
+    xml_text = _wrap_mjcf(name, _resolve_tex(material, texture_name), _format_rgba(color_rgba), geoms)
+    xml_path.write_text(xml_text, encoding="utf-8")
+
+    return AssetSpec(
+        id=name,
+        source="procedural",
+        role="fixture",
+        visual_name=visual_name,
+        xml_path=str(xml_path),
+        bounds=[[-hx, -hy, 0.0], [hx, hy, height]],
+        radius=float(math.hypot(hx, hy)),
+        geometry={"primitive": "procedural_partition", "width": width, "thickness": thickness, "height": height},
+        material={"name": material, "texture": _resolve_tex(material, texture_name), "rgba": list(color_rgba)},
+        dynamics={"density_kg_m3": density, "estimated_mass_kg": 0.9, "friction": fric, "static_fixture": True},
+        affordance={"obstacle": True},
+        provenance={"generator": "procedural_assets.create_partition_wall", "convex_primitives": 1},
+    )
+
+
+def create_drawer_cabinet(
+    out_dir: str | Path,
+    *,
+    name: str = "proc_drawer_cabinet",
+    visual_name: str = "wooden drawer cabinet",
+    width: float = 0.220,
+    depth: float = 0.180,
+    height: float = 0.140,
+    material: str = "wood",
+    color_rgba: tuple[float, ...] = (0.64, 0.44, 0.26, 1.0),
+    texture_name: str | None = None,
+) -> AssetSpec:
+    """Generate an articulated 3D cabinet fixture with a real MuJoCo sliding drawer + handle."""
+    width = float(np.clip(width, 0.16, 0.30))
+    depth = float(np.clip(depth, 0.14, 0.24))
+    height = float(np.clip(height, 0.10, 0.20))
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    xml_path = out_dir / f"{name}.xml"
+
+    density = MATERIAL_DENSITY_KG_M3.get(material, 680.0)
+    fric = MATERIAL_FRICTION.get(material, [0.85, 0.005, 0.0001])
+    fric_str = " ".join(str(x) for x in fric)
+    mat_name = f"{name}_mat"
+    tex_path = _resolve_tex(material, texture_name)
+    rgba_str = _format_rgba(color_rgba)
+
+    wt = 0.012
+    hwt = 0.5 * wt
+    hx, hy = 0.5 * width, 0.5 * depth
+    hz = 0.5 * height
+    # Outer shell (left, right, back, bottom, top)
+    shell = [
+        ("cab_l", -(hx - hwt), 0.0, hz, hwt, hy, hz),
+        ("cab_r", (hx - hwt), 0.0, hz, hwt, hy, hz),
+        ("cab_b", 0.0, (hy - hwt), hz, hx - wt, hwt, hz),
+        ("cab_bot", 0.0, 0.0, hwt, hx - wt, hy, hwt),
+        ("cab_top", 0.0, 0.0, height - hwt, hx, hy, hwt),
+    ]
+    shell_xml = []
+    for pname, px, py, pz, sx, sy, sz in shell:
+        shell_xml.append(
+            f'        <geom name="{pname}_col" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="0" friction="{fric_str}" density="{density:.1f}" rgba="0.8 0.8 0.8 0"/>'
+        )
+        shell_xml.append(
+            f'        <geom name="{pname}_vis" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="1" contype="0" conaffinity="0" mass="0" material="{mat_name}"/>'
+        )
+
+    # Sliding drawer child body (slides out along -Y toward the robot!)
+    dhx = hx - wt - 0.006
+    dhy = hy - wt - 0.008
+    dh = height - 2 * wt - 0.014
+    dz0 = wt + 0.006
+    slide_range = round(min(0.13, depth * 0.65), 3)
+    drawer_parts = [
+        ("drw_bot", 0.0, 0.0, dz0 + 0.004, dhx, dhy, 0.004),
+        ("drw_front", 0.0, -dhy, dz0 + 0.5 * dh, dhx, 0.005, 0.5 * dh),
+        ("drw_l", -(dhx - 0.004), 0.0, dz0 + 0.5 * dh, 0.004, dhy, 0.5 * dh),
+        ("drw_r", (dhx - 0.004), 0.0, dz0 + 0.5 * dh, 0.004, dhy, 0.5 * dh),
+        ("drw_handle", 0.0, -(dhy + 0.018), dz0 + 0.5 * dh, 0.032, 0.008, 0.008),
+    ]
+    drw_xml = [f'        <body name="drawer_tray" pos="0 0 0">']
+    drw_xml.append(f'          <joint name="drawer_slide" type="slide" axis="0 -1 0" limited="true" range="0 {slide_range}" damping="6.0" frictionloss="0.5"/>')
+    for pname, px, py, pz, sx, sy, sz in drawer_parts:
+        h_mat = f'rgba="0.85 0.72 0.25 1"' if pname == "drw_handle" else f'material="{mat_name}"'
+        drw_xml.append(
+            f'          <geom name="{pname}_col" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="0" friction="{fric_str}" density="{density * 0.6:.1f}" rgba="0.8 0.8 0.8 0"/>'
+        )
+        drw_xml.append(
+            f'          <geom name="{pname}_vis" type="box" pos="{px:.5f} {py:.5f} {pz:.5f}" '
+            f'size="{sx:.5f} {sy:.5f} {sz:.5f}" group="1" contype="0" conaffinity="0" mass="0" {h_mat}/>'
+        )
+    drw_xml.append('        </body>')
+
+    xml_text = _wrap_mjcf(name, tex_path, rgba_str, shell_xml + drw_xml)
+    xml_path.write_text(xml_text, encoding="utf-8")
+
+    return AssetSpec(
+        id=name,
+        source="procedural",
+        role="fixture",
+        visual_name=visual_name,
+        xml_path=str(xml_path),
+        bounds=[[-hx, -(hy + 0.024), 0.0], [hx, hy, height]],
+        radius=float(math.hypot(hx, hy + 0.024)),
+        geometry={"primitive": "procedural_drawer_cabinet", "width": width, "depth": depth, "height": height,
+                  "top_surface_z": round(height, 4)},
+        material={"name": material, "texture": tex_path, "rgba": list(color_rgba)},
+        dynamics={"density_kg_m3": density, "estimated_mass_kg": 2.4, "friction": fric, "static_fixture": True},
+        articulation={"type": "prismatic", "joints": [{"name": "drawer_slide", "axis": [0, -1, 0], "range": [0.0, slide_range]}]},
+        affordance={"articulated_open": True, "supports_placement_top": True},
+        provenance={"generator": "procedural_assets.create_drawer_cabinet", "convex_primitives": 10},
+    )

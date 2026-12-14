@@ -196,6 +196,7 @@ def _build_env_class():
                     wall.set("file", style["wall"])
 
             self._v2s_objects = []
+            self._v2s_fixtures = []
             self._v2s_obj_meta = {}
             for item in self.spec.get("objects", []):
                 oid = str(item["id"])
@@ -209,10 +210,29 @@ def _build_env_class():
                 self._v2s_objects.append(obj)
                 self._v2s_obj_meta[oid] = item
 
+            # Non-flat 3D fixtures (shelves, partition walls, articulated drawer cabinets) welded onto tabletop!
+            for fitem in self.spec.get("fixtures", []):
+                fid = str(fitem["id"])
+                fxml = str(Path(fitem["xml_path"]).resolve())
+                fobj = MujocoXMLObject(
+                    fname=fxml,
+                    duplicate_collision_geoms=False,
+                    name=fid,
+                    joints=None,
+                )
+                fx, fy = float(fitem["world_xy"][0]), float(fitem["world_xy"][1])
+                fz = float(self.table_offset[2]) + float(fitem.get("spawn_z_offset", 0.001))
+                fyaw = float(fitem.get("yaw_rad", 0.0))
+                body_el = fobj.get_obj()
+                body_el.set("pos", f"{fx:.5f} {fy:.5f} {fz:.5f}")
+                body_el.set("quat", f"{math.cos(fyaw / 2.0):.6f} 0 0 {math.sin(fyaw / 2.0):.6f}")
+                self._v2s_fixtures.append(fobj)
+                self._v2s_obj_meta[fid] = fitem
+
             self.model = ManipulationTask(
                 mujoco_arena=mujoco_arena,
                 mujoco_robots=[robot.robot_model for robot in self.robots],
-                mujoco_objects=self._v2s_objects,
+                mujoco_objects=self._v2s_objects + self._v2s_fixtures,
             )
 
         def _setup_references(self):
