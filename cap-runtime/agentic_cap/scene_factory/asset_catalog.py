@@ -29,6 +29,17 @@ ASSET_SPECS = {
 ROLES = {k: v[1] for k, v in ASSET_SPECS.items()}
 SIGNS = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
 
+# HOPE tall cans/bottles/cartons have their vertical axis along +Y in XML;
+# rotating +90 deg around X stands them upright along +Z.
+_QUAT_X90_WXYZ = [0.7071067811865476, 0.7071067811865476, 0.0, 0.0]
+CANONICAL_QUAT_WXYZ = {
+    "alphabet_soup": _QUAT_X90_WXYZ,
+    "tomato_sauce": _QUAT_X90_WXYZ,
+    "ketchup": _QUAT_X90_WXYZ,
+    "orange_juice": _QUAT_X90_WXYZ,
+    "milk": _QUAT_X90_WXYZ,
+}
+
 
 def load_catalog(root):
     catalog = {}
@@ -53,12 +64,19 @@ def load_catalog(root):
         if not vertices:
             raise ValueError(f"no collision geometry in {xml}")
         vertices = np.asarray(vertices)
+        cquat = CANONICAL_QUAT_WXYZ.get(name, [1.0, 0.0, 0.0, 0.0])
+        crot = Rotation.from_quat([cquat[1], cquat[2], cquat[3], cquat[0]])
+        vertices_upright = crot.apply(vertices)
+        # Local unit vector that points along world +Z when upright
+        canonical_up_local = crot.inv().apply([0.0, 0.0, 1.0]).tolist()
         entry = {
             "xml_path": str(xml),
             "role": role,
             "visual_name": visual_name,
-            "bounds": [vertices.min(axis=0).tolist(), vertices.max(axis=0).tolist()],
-            "radius": float(np.linalg.norm(vertices[:, :2], axis=1).max()),
+            "canonical_quat": list(cquat),
+            "canonical_up_local": [round(float(v), 6) for v in canonical_up_local],
+            "bounds": [vertices_upright.min(axis=0).tolist(), vertices_upright.max(axis=0).tolist()],
+            "radius": float(np.linalg.norm(vertices_upright[:, :2], axis=1).max()),
         }
         if role == "container":
             if body.find("site[@name='contain_region']") is None:

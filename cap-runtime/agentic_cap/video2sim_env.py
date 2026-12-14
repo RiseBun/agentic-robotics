@@ -122,7 +122,8 @@ def _build_env_class():
 
         def _load_model(self):
             super()._load_model()
-            xpos = self.robots[0].robot_model.base_xpos_offset["table"](self.table_full_size[0])
+            xpos = list(self.robots[0].robot_model.base_xpos_offset["table"](self.table_full_size[0]))
+            # Keep robot base anchored at standard pedestal height (0.80) while table_offset[2] varies
             self.robots[0].robot_model.set_base_xpos(xpos)
 
             mujoco_arena = TableArena(
@@ -163,15 +164,35 @@ def _build_env_class():
             )
 
             if self.spec.get("appearance"):
+                from scipy.spatial.transform import Rotation as _Rot
                 style = self.spec["appearance"]
                 camera = mujoco_arena.worldbody.find(".//camera[@name='agentview']")
-                pos = np.fromstring(camera.get("pos"), sep=" ")
-                camera.set("pos", " ".join(map(str, pos + style["camera_delta"])))
+                if camera is not None:
+                    pos = np.fromstring(camera.get("pos"), sep=" ")
+                    cdelta = np.asarray(style.get("camera_delta", [0.0, 0.0, 0.0]), dtype=np.float64)
+                    camera.set("pos", " ".join(map(str, pos + cdelta)))
+                    ceuler = style.get("camera_euler_deg")
+                    if ceuler and any(abs(float(v)) > 1e-6 for v in ceuler):
+                        q_wxyz = np.fromstring(camera.get("quat"), sep=" ")
+                        r_orig = _Rot.from_quat([q_wxyz[1], q_wxyz[2], q_wxyz[3], q_wxyz[0]])
+                        r_jit = _Rot.from_euler("xyz", [float(v) for v in ceuler], degrees=True)
+                        q_xyzw = (r_jit * r_orig).as_quat()
+                        camera.set("quat", f"{q_xyzw[3]:.6f} {q_xyzw[0]:.6f} {q_xyzw[1]:.6f} {q_xyzw[2]:.6f}")
+                brightness = float(style.get("brightness", 1.0))
+                tint = np.asarray(style.get("rgb_tint", [1.0, 1.0, 1.0]), dtype=np.float64)
+                amb_scale = float(style.get("ambient_scale", 1.0))
+                lpos_delta = np.asarray(style.get("light_pos_delta", [0.0, 0.0, 0.0]), dtype=np.float64)
                 for light in mujoco_arena.worldbody.iter("light"):
                     rgb = np.fromstring(light.get("diffuse", "0.7 0.7 0.7"), sep=" ")
-                    light.set("diffuse", " ".join(map(str, rgb * style["brightness"])))
+                    light.set("diffuse", " ".join(map(str, np.clip(rgb * brightness * tint, 0.05, 1.5))))
+                    if light.get("ambient") is not None:
+                        amb = np.fromstring(light.get("ambient"), sep=" ")
+                        light.set("ambient", " ".join(map(str, np.clip(amb * amb_scale, 0.02, 1.0))))
+                    if light.get("pos") is not None and np.any(np.abs(lpos_delta) > 1e-6):
+                        lp = np.fromstring(light.get("pos"), sep=" ")
+                        light.set("pos", " ".join(map(str, lp + lpos_delta)))
                 wall = mujoco_arena.asset.find("texture[@name='tex-light-gray-plaster']")
-                if wall is not None:
+                if wall is not None and style.get("wall"):
                     wall.set("file", style["wall"])
 
             self._v2s_objects = []
@@ -203,14 +224,41 @@ def _build_env_class():
         def _reset_internal(self):
             super()._reset_internal()
             if self.spec.get("schema") == "scene_factory.v1":
+                from scipy.spatial.transform import Rotation as _Rot
                 from .scene_factory.physics_gate import settle
+
+                # Apply Physics Dynamics DR (friction & mass scaling) cleanly
+                pdr = self.spec.get("physics_dr") or {}
+                f_scale = float(pdr.get("geom_friction_scale", 1.0))
+                m_scale = float(pdr.get("body_mass_scale", 1.0))
+                if not hasattr(self, "_v2s_orig_friction"):
+                    self._v2s_orig_friction = self.sim.model.geom_friction.copy()
+                    self._v2s_orig_mass = self.sim.model.body_mass.copy()
+                    self._v2s_orig_inertia = self.sim.model.body_inertia.copy()
+                self.sim.model.geom_friction[:] = self._v2s_orig_friction
+                self.sim.model.body_mass[:] = self._v2s_orig_mass
+                self.sim.model.body_inertia[:] = self._v2s_orig_inertia
+                if abs(f_scale - 1.0) > 1e-4:
+                    table_bid = self.sim.model.body_name2id("table")
+                    target_bids = {table_bid} | set(self._v2s_body_ids.values())
+                    for g in range(self.sim.model.ngeom):
+                        if self.sim.model.geom_bodyid[g] in target_bids:
+                            self.sim.model.geom_friction[g, 0] = np.clip(self._v2s_orig_friction[g, 0] * f_scale, 0.2, 2.0)
+                if abs(m_scale - 1.0) > 1e-4:
+                    for bid in self._v2s_body_ids.values():
+                        self.sim.model.body_mass[bid] = max(0.02, self._v2s_orig_mass[bid] * m_scale)
+                        self.sim.model.body_inertia[bid] = np.maximum(1e-6, self._v2s_orig_inertia[bid] * m_scale)
 
                 for obj in self._v2s_objects:
                     meta = self._v2s_obj_meta[obj.name]
-                    yaw = meta["yaw_rad"] / 2
+                    cquat = meta.get("canonical_quat", [1.0, 0.0, 0.0, 0.0])
+                    r_can = _Rot.from_quat([cquat[1], cquat[2], cquat[3], cquat[0]])
+                    r_yaw = _Rot.from_euler("z", float(meta["yaw_rad"]), degrees=False)
+                    q_xyzw = (r_yaw * r_can).as_quat()
+                    q_wxyz = [float(q_xyzw[3]), float(q_xyzw[0]), float(q_xyzw[1]), float(q_xyzw[2])]
                     self.sim.data.set_joint_qpos(obj.joints[0], np.array([
                         *meta["world_xy"], self.table_offset[2] + meta["spawn_z_offset"],
-                        math.cos(yaw), 0.0, 0.0, math.sin(yaw),
+                        *q_wxyz,
                     ]))
                 self.sim.forward()
                 settle(self)

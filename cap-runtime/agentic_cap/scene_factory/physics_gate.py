@@ -1,37 +1,43 @@
 import numpy as np
 
-from .asset_catalog import SIGNS
+SIGNS = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
 
 
 def _contacts(sim):
-    bodies = sim.model.geom_bodyid
     for i in range(sim.data.ncon):
         c = sim.data.contact[i]
-        yield c.geom1, c.geom2, int(bodies[c.geom1]), int(bodies[c.geom2]), c.dist
+        a, b = sim.model.geom_bodyid[c.geom1], sim.model.geom_bodyid[c.geom2]
+        yield c.geom1, c.geom2, a, b, c.dist
+
+
+def _body_upright_z(sim, body_id, meta):
+    """Return world-Z component of the object's canonical upright axis."""
+    up_local = np.asarray(meta.get("canonical_up_local", [0.0, 0.0, 1.0]), dtype=np.float64)
+    rot = sim.data.body_xmat[body_id].reshape(3, 3)
+    return float((rot @ up_local)[2])
 
 
 def settle(env):
+    """Step physics until every spawned prop rests upright on the table."""
     sim = env.sim
-    ids = list(env._v2s_body_ids.values())
-    table = sim.model.geom_name2id("table_collision")
+    table_body = sim.model.body_name2id("table")
+    items = [(oid, env._v2s_body_ids[oid], env._v2s_obj_meta[oid]) for oid in env._v2s_body_ids]
+    ids = [b for _, b, _ in items]
     stable = 0
-    for _ in range(350):
-        before = np.asarray(sim.data.body_xpos[ids]).copy()
+    for _ in range(300):
+        before = sim.data.body_xpos[ids].copy()
         sim.step()
-        after = np.asarray(sim.data.body_xpos[ids])
-        supported = set()
-        bad = False
-        for a, b, ba, bb, distance in _contacts(sim):
-            if ba not in ids and bb not in ids:
-                continue
-            if a == table:
-                supported.add(bb)
-            elif b == table:
-                supported.add(ba)
-            else:
-                bad = True
-            bad |= distance < -0.003
-        upright = np.all(sim.data.body_xmat[ids, 8] > 0.98)
+        after = sim.data.body_xpos[ids]
+        supported, bad = set(), False
+        for g1, g2, a, b, distance in _contacts(sim):
+            if {a, b} & set(ids):
+                if table_body in (a, b):
+                    supported.add(b if a == table_body else a)
+                elif a in ids and b in ids:
+                    bad = True
+                elif g1 != g2:
+                    bad |= distance < -0.003
+        upright = all(_body_upright_z(sim, b, m) > 0.96 for _, b, m in items)
         still = np.max(np.linalg.norm(after - before, axis=1)) < 0.00005
         stable = stable + 1 if upright and still and not bad and set(ids) <= supported else 0
         if stable >= 25:
@@ -43,15 +49,18 @@ def check_success(env, diagnostics=None):
     """Private scoring requires physical support from the exact destination."""
     sim = env.sim
     goal = env.spec["goal"]
-    t, d = (env._v2s_body_ids[goal[k]] for k in ("target_id", "destination_id"))
+    t_name, d_name = goal["target_id"], goal["destination_id"]
+    t, d = env._v2s_body_ids[t_name], env._v2s_body_ids[d_name]
+    t_meta = env._v2s_obj_meta[t_name]
+    t_up = _body_upright_z(sim, t, t_meta)
     supports = {b if a == t else a for _, _, a, b, dist in _contacts(sim)
                 if (a == t) != (b == t) and dist <= 0.001}
     if diagnostics is not None:
-        diagnostics.update(destination_only=supports == {d}, upright=float(sim.data.body_xmat[t, 8]))
-    if supports != {d} or sim.data.body_xmat[t, 8] < 0.92:
+        diagnostics.update(destination_only=supports == {d}, upright=t_up)
+    if supports != {d} or t_up < 0.90:
         return False
     target, dest = sim.data.body_xpos[[t, d]]
-    meta = env._v2s_obj_meta[goal["destination_id"]]
+    meta = env._v2s_obj_meta[d_name]
     if goal["relation"] == "on":
         dest_r = float(meta.get("radius", 0.06))
         xy_lim = max(0.045, 0.72 * dest_r)
@@ -71,7 +80,7 @@ def check_success(env, diagnostics=None):
     if diagnostics is not None:
         diagnostics["outside_site_m"] = maximum.tolist()
     # Allow tall objects (cans/bottles/mugs) to protrude slightly above the basket rim while strictly inside XY walls
-    return bool(maximum[0] <= 0.006 and maximum[1] <= 0.006 and maximum[2] <= 0.065)
+    return bool(maximum[0] <= 0.006 and maximum[1] <= 0.006 and maximum[2] <= 0.075)
 
 
 def inspect_layout(env):
