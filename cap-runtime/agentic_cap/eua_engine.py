@@ -401,3 +401,104 @@ def create_counterfactual_forks(
         _emit("fixtures_3d", f"remove {len(base_spec['fixtures'])} 3D fixtures", s5)
 
     return forks
+
+
+BLENDER_RECIPE_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["name", "visual_name", "material", "color_rgb", "profile_rz_mm", "rationale"],
+    "properties": {
+        "rationale": {"type": "string"},
+        "name": {"type": "string"},
+        "visual_name": {"type": "string"},
+        "material": {"type": "string", "enum": ["ceramic", "wood", "metal", "plastic", "glass"]},
+        "color_rgb": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+        "segments": {"type": "integer"},
+        "profile_rz_mm": {
+            "type": "array",
+            "minItems": 5,
+            "maxItems": 14,
+            "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        },
+        "handle": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["depth_mm", "thickness_mm", "z_low_ratio", "z_high_ratio", "mirror_dual"],
+            "properties": {
+                "depth_mm": {"type": "number"},
+                "thickness_mm": {"type": "number"},
+                "z_low_ratio": {"type": "number"},
+                "z_high_ratio": {"type": "number"},
+                "mirror_dual": {"type": "boolean"},
+            },
+        },
+        "spout": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["z_ratio", "length_mm", "radius_mm", "angle_deg"],
+            "properties": {
+                "z_ratio": {"type": "number"},
+                "length_mm": {"type": "number"},
+                "radius_mm": {"type": "number"},
+                "angle_deg": {"type": "number"},
+            },
+        },
+        "lid": {
+            "type": ["object", "null"],
+            "additionalProperties": False,
+            "required": ["radius_mm", "thickness_mm", "knob_radius_mm", "knob_height_mm"],
+            "properties": {
+                "radius_mm": {"type": "number"},
+                "thickness_mm": {"type": "number"},
+                "knob_radius_mm": {"type": "number"},
+                "knob_height_mm": {"type": "number"},
+            },
+        },
+    },
+}
+
+
+def propose_blender_asset(
+    prompt: str,
+    *,
+    seed: int = 1,
+    vllm_url: str = DEFAULT_VLLM_URL,
+    model: str = DEFAULT_MODEL,
+) -> dict[str, Any]:
+    """Ask local Thor Qwen 27B to design a custom 3D object recipe (revolved profile + handle + spout + lid)
+    for Blender 4.2 Headless execution on the x86-64 RTX 4090 node."""
+    sys_msg = (
+        "You are an Environment-Use Agent (EUA) 3D industrial designer creating physically valid tabletop kitchen objects "
+        "for Blender 4.2 revolved-mesh modeling and Franka Panda manipulation. "
+        "Design `profile_rz_mm`: a closed hollow cross-section list of [radius_mm, z_mm] pairs starting at bottom center [0, 0], "
+        "going out along the flat base (e.g. [38, 0]), up the outer wall (radius 30..58mm, height 55..110mm), over the rim, "
+        "down the inner wall (5-6mm thinner), and back to inner bottom center [0, 7]. "
+        "Include `handle` (mirror_dual=true for two-handled pots, false for single-handle teapots/mugs), "
+        "optional `spout` (for teapots/kettles), and optional `lid` (radius_mm matching top rim radius, knob_radius_mm 8..14). "
+        "color_rgb values must be in [0.0, 1.0]. Return ONLY valid JSON matching the schema."
+    )
+    res = requests.post(
+        vllm_url,
+        timeout=90,
+        json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": sys_msg},
+                {"role": "user", "content": prompt},
+            ],
+            "seed": seed,
+            "temperature": 0.35,
+            "max_tokens": 1024,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "blender_asset_recipe", "schema": BLENDER_RECIPE_SCHEMA},
+            },
+        },
+    )
+    if not res.ok:
+        raise RuntimeError(f"vLLM error {res.status_code}: {res.text[:400]}")
+    recipe = json.loads(res.json()["choices"][0]["message"]["content"])
+    recipe["name"] = "".join(c if (c.isalnum() or c == "_") else "_" for c in recipe["name"].strip()) or "qwen_asset"
+    recipe.setdefault("segments", 32)
+    return recipe
