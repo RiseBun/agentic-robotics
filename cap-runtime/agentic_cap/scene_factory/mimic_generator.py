@@ -139,6 +139,8 @@ def generate_episode(
     img_size: int = 128,
     camera_render_size: int = 256,
     seed_profile: dict[str, float] | None = None,
+    step_callback=None,
+    callback_stride: int = 4,
 ) -> dict[str, Any]:
     """Generate and physically verify a single trajectory for `scene_spec_path`."""
     t0 = time.time()
@@ -278,6 +280,8 @@ def generate_episode(
                 )
             )
             obs = res.observation
+            if step_callback is not None and (tick_counter % max(1, int(callback_stride)) == 0):
+                step_callback(env)
 
         def _move_to(pos: np.ndarray, rot: np.ndarray, grip: float, *, max_steps: int = 120, pos_tol: float = 0.007):
             # Cartesian-interpolated warm-started IK: moves in a guaranteed collision-free straight line!
