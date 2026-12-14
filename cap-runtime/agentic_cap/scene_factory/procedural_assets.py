@@ -729,7 +729,7 @@ def create_drawer_cabinet(
         bounds=[[-hx, -(hy + 0.024), 0.0], [hx, hy, height]],
         radius=float(math.hypot(hx, hy + 0.024)),
         geometry={"primitive": "procedural_drawer_cabinet", "width": width, "depth": depth, "height": height,
-                  "top_surface_z": round(height, 4)},
+                  "top_surface_z": round(height, 4), "drawer_floor_z": round(dz0 + 0.008, 4), "drawer_inner_xy": [round(dhx - 0.01, 4), round(dhy - 0.01, 4)]},
         material={"name": material, "texture": tex_path, "rgba": list(color_rgba)},
         dynamics={"density_kg_m3": density, "estimated_mass_kg": 2.4, "friction": fric, "static_fixture": True},
         articulation={"type": "prismatic", "joints": [{"name": "drawer_slide", "axis": [0, -1, 0], "range": [0.0, slide_range]}]},

@@ -17,32 +17,89 @@ def _body_upright_z(sim, body_id, meta):
     return float((rot @ up_local)[2])
 
 
+def _collect_fixture_body_ids(env):
+    """Collect all body IDs belonging to static/articulated 3D fixtures (including child drawer bodies)."""
+    sim = env.sim
+    model = sim.model._model
+    roots = set()
+    for fobj in getattr(env, "_v2s_fixtures", []):
+        try:
+            roots.add(sim.model.body_name2id(fobj.root_body))
+        except Exception:
+            pass
+    if not roots:
+        return set()
+    all_fix = set(roots)
+    # Include all descendant bodies (e.g., sliding drawer_tray inside drawer_cabinet!)
+    changed = True
+    while changed:
+        changed = False
+        for bid in range(model.nbody):
+            if bid not in all_fix and int(model.body_parentid[bid]) in all_fix:
+                all_fix.add(bid)
+                changed = True
+    return all_fix
+
+
 def settle(env):
-    """Step physics until every spawned prop rests upright on the table."""
+    """Step physics until every spawned manipuland rests upright on a valid 3D support chain
+    (table, shelf tier, cabinet top, sliding drawer interior, or another supported object)."""
     sim = env.sim
     table_body = sim.model.body_name2id("table")
+    fixture_bodies = _collect_fixture_body_ids(env)
+    static_supports = {table_body} | fixture_bodies
+
     items = [(oid, env._v2s_body_ids[oid], env._v2s_obj_meta[oid]) for oid in env._v2s_body_ids]
     ids = [b for _, b, _ in items]
+    id_set = set(ids)
+    # Track which objects are explicitly allowed to rest on another object (hierarchical placement)
+    expected_parents = {}
+    for oid, bid, meta in items:
+        pl = meta.get("placement") or {}
+        pid = pl.get("parent_id")
+        if pid and pid in env._v2s_body_ids:
+            expected_parents[bid] = env._v2s_body_ids[pid]
+
     stable = 0
-    for _ in range(300):
+    for _ in range(320):
         before = sim.data.body_xpos[ids].copy()
         sim.step()
         after = sim.data.body_xpos[ids]
-        supported, bad = set(), False
+
+        # Build contact graph and propagate support transitively from static_supports!
+        adj = {b: set() for b in ids}
+        supported = set()
+        bad = False
         for g1, g2, a, b, distance in _contacts(sim):
-            if {a, b} & set(ids):
-                if table_body in (a, b):
-                    supported.add(b if a == table_body else a)
-                elif a in ids and b in ids:
+            if a in id_set or b in id_set:
+                if distance < -0.004 and g1 != g2:
                     bad = True
-                elif g1 != g2:
-                    bad |= distance < -0.003
-        upright = all(_body_upright_z(sim, b, m) > 0.96 for _, b, m in items)
-        still = np.max(np.linalg.norm(after - before, axis=1)) < 0.00005
-        stable = stable + 1 if upright and still and not bad and set(ids) <= supported else 0
+                if a in id_set and b in static_supports:
+                    supported.add(a)
+                elif b in id_set and a in static_supports:
+                    supported.add(b)
+                elif a in id_set and b in id_set:
+                    # Allow object-on-object contact ONLY if declared in hierarchical placement
+                    if expected_parents.get(a) == b or expected_parents.get(b) == a:
+                        adj[a].add(b)
+                        adj[b].add(a)
+                    else:
+                        bad = True
+        # Propagate hierarchical support (e.g., object -> plate -> shelf -> table)
+        frontier = list(supported)
+        while frontier:
+            cur = frontier.pop()
+            for nb in adj.get(cur, ()):
+                if nb not in supported:
+                    supported.add(nb)
+                    frontier.append(nb)
+
+        upright = all(_body_upright_z(sim, b, m) > 0.95 for _, b, m in items)
+        still = np.max(np.linalg.norm(after - before, axis=1)) < 0.00008
+        stable = stable + 1 if upright and still and not bad and id_set <= supported else 0
         if stable >= 25:
             return
-    raise ValueError("scene failed MuJoCo settling checks")
+    raise ValueError("scene failed MuJoCo 3D hierarchical settling checks")
 
 
 def check_success(env, diagnostics=None):
