@@ -90,7 +90,7 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     ds = CuratedChunkDataset(args.dataset, horizon=args.horizon, augment=True)
-    loader = DataLoader(ds, batch_size=min(args.batch_size, len(ds)), shuffle=True, drop_last=False, num_workers=2, pin_memory=True)
+    loader = DataLoader(ds, batch_size=min(args.batch_size, len(ds)), shuffle=True, drop_last=False, num_workers=4, pin_memory=True, persistent_workers=True)
 
     state_dim = ds.state_mean.shape[0]
     action_dim = ds.act_min.shape[0]
@@ -111,7 +111,8 @@ def main():
         for ov, wr, st, act in loader:
             ov, wr, st, act = ov.to(device), wr.to(device), st.to(device), act.to(device)
             opt.zero_grad(set_to_none=True)
-            loss = model.compute_loss(ov, wr, st, act)
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16, enabled=(device.type == 'cuda')):
+                loss = model.compute_loss(ov, wr, st, act)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

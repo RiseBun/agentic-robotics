@@ -88,7 +88,8 @@ def main():
         if cap_rt not in sys.path:
             sys.path.insert(0, cap_rt)
         from agentic_cap.video2sim_env import make_video2sim_adapter
-        ad = make_video2sim_adapter(args.v2s_scene, camera_height=240, camera_width=320, horizon=args.max_steps + 50)
+        cam_h, cam_w = (256, 256) if args.suite == 'scene_factory' else (240, 320)
+        ad = make_video2sim_adapter(args.v2s_scene, camera_height=cam_h, camera_width=cam_w, horizon=args.max_steps + 50)
         task_ref = f'video2sim:{Path(args.v2s_scene).parent.name}'
         if args.suite == 'scene_factory':
             if seeds != [ad.registry.spec['seed']]:
