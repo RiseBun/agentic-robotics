@@ -239,6 +239,31 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "compose_blender_asset",
+            "description": "Compose a custom 3D vessel (pot, teapot, cup, vase) via remote RTX 4090 Blender 4.2 Headless (revolved profile + optional handle/spout/lid), automatically compiled with segmented hollow convex collision walls, handle/knob collisions, and 6-pillar functional MuJoCo probes, then placed on a SupportSurface.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "object_id": {"type": "string"},
+                    "visual_name": {"type": "string"},
+                    "profile_rz_mm": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+                    "color_rgb": {"type": "array", "items": {"type": "number"}},
+                    "material": {"type": "string", "default": "ceramic"},
+                    "handle": {"type": "object"},
+                    "spout": {"type": "object"},
+                    "lid": {"type": "object"},
+                    "parent_id": {"type": "string", "default": "table"},
+                    "surface_name": {"type": "string", "default": "table_top"},
+                    "local_x": {"type": "number", "default": 0.0},
+                    "local_y": {"type": "number", "default": 0.0},
+                },
+                "required": ["object_id", "visual_name", "profile_rz_mm", "local_x", "local_y"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_skill_memory",
             "description": "Save the verified world design and lessons learned into persistent SkillMemoryBank (call ONLY after verify_physics passes).",
             "parameters": {
@@ -716,6 +741,65 @@ class EUAWorldToolbox:
         self.last_physics_ok = False
         self._push_live_viser()
         return {"ok": True, "rolled_back_to": label}
+
+
+    def tool_compose_blender_asset(
+        self,
+        object_id: str,
+        visual_name: str,
+        profile_rz_mm: list[list[float]],
+        local_x: float = 0.0,
+        local_y: float = 0.0,
+        parent_id: str = "table",
+        surface_name: str = "table_top",
+        color_rgb: list[float] | None = None,
+        material: str = "ceramic",
+        handle: dict[str, Any] | None = None,
+        spout: dict[str, Any] | None = None,
+        lid: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        from ..scene_factory.blender_bridge import build_asset_remote_4090
+
+        recipe: dict[str, Any] = {
+            "name": object_id,
+            "visual_name": visual_name,
+            "material": material,
+            "color_rgb": color_rgb or [0.18, 0.48, 0.82],
+            "segments": 32,
+            "profile_rz_mm": profile_rz_mm,
+        }
+        if handle:
+            recipe["handle"] = handle
+        if spout:
+            recipe["spout"] = spout
+        if lid:
+            recipe["lid"] = lid
+
+        specs = build_asset_remote_4090(recipe, self.assets_dir / "blender_4090")
+        body_spec = specs[0]
+        val_res = validate_asset_spec(body_spec)
+        self.asset_specs[object_id] = body_spec
+        entry = body_spec.to_catalog_entry()
+        entry["id"] = object_id
+        lo, hi = entry["bounds"]
+        entry["diameter_m"] = round(2.0 * float(entry["radius"]), 4)
+        entry["height_m"] = round(float(hi[2] - lo[2]), 4)
+
+        self.world.objects = [o for o in self.world.objects if o["id"] != object_id]
+        self.world.placements = [p for p in self.world.placements if p.object_id != object_id]
+        pnode = PlacementNode(object_id=object_id, parent_id=parent_id, surface_name=surface_name, local_xy=[float(local_x), float(local_y)], free_body=True)
+        wxyz, _ = self.world.resolve_world_pose(pnode)
+        self.world.objects.append(entry)
+        self.world.placements.append(pnode)
+        self.last_physics_ok = False
+        self._push_live_viser()
+        return {
+            "ok": bool(val_res["valid"]),
+            "object_id": object_id,
+            "resolved_world_surface_xyz": wxyz,
+            "functional_probes": val_res["checks"].get("functional_probes"),
+            "errors": val_res["errors"],
+        }
 
     def tool_save_skill_memory(
         self,
