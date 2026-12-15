@@ -37,6 +37,7 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
+from room_compiler import CompositionalRoomSpec
 from robocasa_data_collector import (
     CAMERAS,
     EpisodeRecorder,
@@ -732,6 +733,8 @@ class WorldManager:
                 return {"ok": True, "active_worlds": sorted(self._worlds.keys())}
             if action == "create_world":
                 return self._create_world(payload)
+            if action == "create_custom_room":
+                return self._create_custom_room(payload)
             if action == "close_world":
                 wid = payload["world_id"]
                 w = self._worlds.pop(wid, None)
@@ -803,6 +806,117 @@ class WorldManager:
                     restore_after=bool(payload.get("restore_after", True)),
                 )
             return {"ok": False, "error": f"Unknown action: {action}"}
+
+    def _create_custom_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import robosuite
+        import robocasa  # noqa: F401
+        from robosuite.controllers import load_composite_controller_config
+
+        wid = str(payload.get("world_id") or f"custom_room_{int(time.time())}")
+        if wid in self._worlds:
+            self._worlds.pop(wid).env.close()
+
+        width_m = float(payload.get("width_m", 4.2))
+        depth_m = float(payload.get("depth_m", 3.6))
+        height_m = float(payload.get("height_m", 3.0))
+        style_id = int(payload.get("style_id", 3))
+        seed = int(payload.get("seed", 42))
+        robot = str(payload.get("robot", "PandaOmron"))
+        regs = tuple(r.strip() for r in str(payload.get("obj_registries", "objaverse,lightwheel")).split(",") if r.strip())
+        w_px = int(payload.get("width", 384))
+        h_px = int(payload.get("height", 288))
+        work_dir = Path(payload.get("work_dir") or f"/tmp/robocasa_worlds/{wid}")
+
+        spec = CompositionalRoomSpec(width_m=width_m, depth_m=depth_m, height_m=height_m, style_id=style_id)
+        zones = payload.get("zones") or {}
+        if not zones:
+            # Sensible minimal default if caller omitted zones
+            zones = {
+                "north": {
+                    "bottom_items": [{"type": "counter", "width": 0.9}, {"type": "sink", "width": 0.95}, {"type": "stove", "width": 0.76}, {"type": "counter", "width": 0.9}],
+                    "top_items": [{"type": "hinge_cabinet", "width": 0.9}, {"type": "hinge_cabinet", "width": 0.95}, {"type": "microwave", "width": 0.76}, {"type": "hinge_cabinet", "width": 0.9}],
+                }
+            }
+        for wall_name, zcfg in zones.items():
+            spec.add_wall_zone(
+                wall=wall_name,
+                bottom_items=zcfg.get("bottom_items") or zcfg.get("bottom") or [],
+                top_items=zcfg.get("top_items") or zcfg.get("top") or [],
+                appliances=zcfg.get("appliances") or [],
+                start_offset_m=float(zcfg.get("start_offset_m", 0.0)),
+            )
+        for st in (payload.get("stools") or []):
+            spec.add_stool(float(st.get("x", 1.8)), float(st.get("y", -2.6)), float(st.get("yaw_deg", 0.0)))
+
+        layout_dict = spec.compile_layout_dict()
+        ctrl = load_composite_controller_config(robot=robot)
+        env = robosuite.make(
+            env_name="Kitchen",
+            robots=robot,
+            controller_configs=ctrl,
+            layout_ids=layout_dict,
+            style_ids=style_id,
+            has_renderer=False,
+            has_offscreen_renderer=True,
+            use_camera_obs=True,
+            camera_names=[c for c, _ in CAMERAS],
+            camera_widths=w_px,
+            camera_heights=h_px,
+            obj_registries=regs,
+            seed=seed,
+            ignore_done=True,
+            translucent_robot=False,
+        )
+        obs = env.reset()
+        lw = LiveWorld(
+            world_id=wid,
+            task="CustomFromScratchRoom",
+            robot=robot,
+            env=env,
+            obs=obs,
+            layout_id=-99,  # custom from-scratch room (not a preset layout!)
+            style_id=style_id,
+            seed=seed,
+            obj_registries=regs,
+            work_dir=work_dir,
+        )
+        lw._settle(5)
+        # Optional initial objects placed on the first counter in the custom room
+        init_objs = payload.get("objects") or []
+        if init_objs:
+            ep_meta = copy.deepcopy(env.get_ep_meta())
+            ep_meta.setdefault("object_cfgs", [])
+            # Find first counter fixture to place objects on
+            counters = [k for k in env.fixtures if "counter" in k.lower() and "sink" not in k.lower()]
+            ref_counter = counters[0] if counters else next(iter(env.fixtures.keys()))
+            for idx, oc in enumerate(init_objs):
+                cat = oc if isinstance(oc, str) else str(oc.get("category", "apple"))
+                oname = f"{cat}_{idx + 1:02d}" if isinstance(oc, str) else str(oc.get("name") or f"{cat}_{idx + 1:02d}")
+                ep_meta["object_cfgs"].append({
+                    "name": oname,
+                    "type": "object",
+                    "obj_groups": cat,
+                    "placement": {"fixture": ref_counter, "size": (0.55, 0.35), "pos": (0.0, 0.0)},
+                })
+            env.set_ep_meta(ep_meta)
+            lw.obs = env.reset()
+            lw._settle(6)
+
+        lw.snapshot("init")
+        self._worlds[wid] = lw
+        obs_res = lw.observe(tag="init", include_b64=bool(payload.get("include_b64", True)))
+        g = lw.world_graph()
+        g["from_scratch"] = True
+        g["room_dimensions_m"] = [width_m, depth_m, height_m]
+        g["zones_declared"] = sorted(list(zones.keys()))
+        return {
+            "ok": True,
+            "world_id": wid,
+            "from_scratch": True,
+            "world_graph": g,
+            "panel_path": obs_res.get("panel_path", ""),
+            "_image_b64": obs_res.get("_image_b64", ""),
+        }
 
     def _create_world(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         import robosuite

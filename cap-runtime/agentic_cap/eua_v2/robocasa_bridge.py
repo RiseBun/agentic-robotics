@@ -275,3 +275,37 @@ def rc_remove_object(world_id: str, object_id: str) -> Dict[str, Any]:
 
 def rc_change_style(world_id: str, style_id: int) -> Dict[str, Any]:
     return _post_world("change_style", {"world_id": world_id, "style_id": int(style_id)}, timeout=120)
+
+
+def rc_design_room_from_scratch(
+    world_id: str,
+    work_dir: str,
+    width_m: float = 4.2,
+    depth_m: float = 3.6,
+    height_m: float = 3.0,
+    style_id: int = 3,
+    zones: Optional[Dict[str, Any]] = None,
+    objects: Optional[List[Any]] = None,
+    stools: Optional[List[Dict[str, Any]]] = None,
+    seed: int = 42,
+    width: int = 384,
+    height: int = 288,
+) -> Dict[str, Any]:
+    return _post_world(
+        "create_custom_room",
+        {
+            "world_id": world_id,
+            "work_dir": work_dir,
+            "width_m": width_m,
+            "depth_m": depth_m,
+            "height_m": height_m,
+            "style_id": style_id,
+            "zones": zones or {},
+            "objects": objects or [],
+            "stools": stools or [],
+            "seed": seed,
+            "width": width,
+            "height": height,
+        },
+        timeout=180,
+    )

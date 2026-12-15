@@ -43,6 +43,7 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_replace_object,
     rc_remove_object,
     rc_change_style,
+    rc_design_room_from_scratch,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -71,6 +72,28 @@ STUDIO_TOOLS = [
                     "query": {"type": "string", "description": "Keyword e.g. 'sink', 'microwave', 'cabinet', 'drawer', 'stove'"},
                     "limit": {"type": "integer", "default": 15},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_design_room_from_scratch",
+            "description": "Design and compile a BRAND-NEW custom room from a 100% BLANK FLOOR (NO preset templates!). Specify room dimensions (width_m, depth_m), style_id (1..61), wall zones ('north', 'west', 'east', 'island') with bottom_items (counter/sink/stove/dishwasher/fridge), top_items (hinge_cabinet/microwave/open_cabinet), appliances (coffee_machine/toaster/blender/electric_kettle), and optional initial objects (apple/mug/bowl/plate/etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "world_id": {"type": "string", "description": "Unique room ID e.g. 'custom_l_kitchen_01'"},
+                    "width_m": {"type": "number", "default": 4.2},
+                    "depth_m": {"type": "number", "default": 3.6},
+                    "style_id": {"type": "integer", "default": 3},
+                    "zones": {
+                        "type": "object",
+                        "description": "Dict mapping wall name ('north','west','east','island') to {bottom_items:[{type,width}], top_items:[{type,width}], appliances:[{type}], start_offset_m:0.0}",
+                    },
+                    "objects": {"type": "array", "items": {"type": "string"}, "description": "Initial countertop objects e.g. ['apple', 'mug']"},
+                },
+                "required": ["world_id", "zones"],
             },
         },
     },
@@ -296,7 +319,7 @@ def _call_llm(messages: List[Dict[str, Any]], backend: str) -> Dict[str, Any]:
     last_err = None
     for attempt in range(4):
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=120) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             last_err = exc
@@ -355,6 +378,34 @@ class StudioState:
         self.add_log("tool", f"调用 {name}({json.dumps(args, ensure_ascii=False)[:140]})")
         if name == "search_robocasa_kitchens":
             return query_robocasa_catalog(query=str(args.get("query", "")), limit=int(args.get("limit", 15)))
+
+        if name == "rc_design_room_from_scratch":
+            wid = str(args.get("world_id") or f"custom_room_{len(self.worlds) + 1:02d}")
+            wdir = str(self.session_dir / wid)
+            res = rc_design_room_from_scratch(
+                world_id=wid,
+                work_dir=wdir,
+                width_m=float(args.get("width_m", 4.2)),
+                depth_m=float(args.get("depth_m", 3.6)),
+                style_id=int(args.get("style_id", 3)),
+                zones=args.get("zones") or {},
+                objects=args.get("objects") or [],
+            )
+            if res.get("ok"):
+                self._refresh_world_meta(wid, panel_path=res.get("panel_path"))
+                g = res.get("world_graph") or {}
+                art_fxs = [{"id": f["id"], "type": f["type"], "open_fraction": f["door_open_fraction"]} for f in g.get("fixtures", []) if f.get("articulated")][:16]
+                return {
+                    "ok": True,
+                    "world_id": wid,
+                    "from_scratch": True,
+                    "num_fixtures": g.get("num_fixtures"),
+                    "objects": g.get("objects"),
+                    "articulated_fixtures_sample": art_fxs,
+                    "panel_path": res.get("panel_path"),
+                    "_image_b64": res.get("_image_b64", ""),
+                }
+            return res
 
         if name == "rc_create_world":
             wid = str(args.get("world_id") or f"kitchen_{len(self.worlds) + 1:02d}")
@@ -771,6 +822,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="scroll" id="chatBox"></div>
     <div class="chat-input-area">
       <div class="presets">
+        <button onclick="usePreset('从零空白地板帮我自主设计一间 4.2m x 3.6m 的全新 L 型现代厨房（不要用预设模板）：北墙依次放台面、水槽、台面、灶台、台面，上方配吊柜和微波炉，加一台咖啡机；西墙放双开门冰箱和台面；中间加一个 1.5m 岛台；台面上放苹果和马克杯，最后完成 G1-G5 验收')">从 0 设计全新厨房</button>
         <button onclick="usePreset('帮我连续生成 2 个不同风格的厨房水槽抓放场景，并逐个完成 G1-G5 验收')">逐个生成 2 套厨房</button>
         <button onclick="usePreset('在当前厨房把目标物体往左移 6 厘米，并把一个吊柜门打开到 75%，然后重新验收')">左移物体+开柜门</button>
         <button onclick="usePreset('在当前厨房目标物体左侧 14 厘米处动态插入一个马克杯 (mug)，并把装修风格换成 style_id=8，保持原有物体位置不变')">插入马克杯+换风格</button>
