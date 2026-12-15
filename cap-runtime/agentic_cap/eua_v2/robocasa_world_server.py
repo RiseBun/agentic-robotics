@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""Persistent RoboCasa World Server for EUA 3.1 (Agent-Editable Physical World).
+
+Runs inside `/home/li/projects/robocasa-ws/.venv/bin/python` on `127.0.0.1:8125`.
+Keeps live MuJoCo RoboCasa worlds in memory keyed by `world_id`, supporting:
+  - create_world / list_worlds / close_world
+  - get_world_graph (unified WorldSpec 3.0 JSON)
+  - move_object (absolute, relative, or semantic relation left_of/right_of/front_of/behind)
+  - set_fixture_state (open/close doors, drawers, microwave, fridge to exact fraction 0..1)
+  - snapshot / restore / diff_world (exact MuJoCo state rollback & structured diff)
+  - observe (live 3-view RGB PNG + base64 JPEG)
+  - verify_6layer (independent G1-G6 verification report)
+  - collect_from_world (collect verified LeRobot v2.1 demos on THIS EXACT edited world!)
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import io
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+
+os.environ.setdefault("MUJOCO_GL", "egl")
+
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+from robocasa_data_collector import (
+    CAMERAS,
+    EpisodeRecorder,
+    _base_R,
+    _get_destination_pos,
+    _hold_grip,
+    _move_base_to_xy,
+    _move_eef_to,
+    export_lerobot_v21,
+)
+
+
+class LiveWorld:
+    def __init__(
+        self,
+        world_id: str,
+        task: str,
+        robot: str,
+        env: Any,
+        obs: Dict[str, Any],
+        layout_id: int,
+        style_id: int,
+        seed: int,
+        obj_registries: Tuple[str, ...],
+        work_dir: Path,
+    ):
+        self.world_id = world_id
+        self.task = task
+        self.robot = robot
+        self.env = env
+        self.obs = obs
+        self.layout_id = layout_id
+        self.style_id = style_id
+        self.seed = seed
+        self.obj_registries = list(obj_registries)
+        self.work_dir = work_dir
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.revision = 0
+        self.snapshots: Dict[str, Dict[str, Any]] = {}
+        self.edit_history: List[Dict[str, Any]] = []
+        self.last_verification: Optional[Dict[str, Any]] = None
+        self.last_execution_ok: bool = False
+        self.last_dataset_dir: str = ""
+
+    def _settle(self, steps: int = 8) -> None:
+        zero = np.zeros(self.env.action_dim, dtype=np.float64)
+        for _ in range(max(1, steps)):
+            self.obs, _, _, _ = self.env.step(zero)
+
+    def _get_object_pos(self, obj_name: str) -> Optional[List[float]]:
+        obj = self.env.objects.get(obj_name)
+        if obj is None:
+            return None
+        try:
+            bid = self.env.sim.model.body_name2id(obj.root_body)
+            return [round(float(v), 4) for v in self.env.sim.data.body_xpos[bid]]
+        except Exception:
+            return None
+
+    def _get_fixture_door_fraction(self, fx_name: str, fx: Any) -> Optional[float]:
+        try:
+            st = fx.get_door_state(self.env)
+            if isinstance(st, dict) and st:
+                vals = [float(v) for v in st.values() if isinstance(v, (int, float))]
+                if vals:
+                    return round(float(np.mean(vals)), 4)
+        except Exception:
+            pass
+        try:
+            m = self.env.sim.model
+            d = self.env.sim.data
+            fracs = []
+            for j in range(m.njnt):
+                jname = m.joint_id2name(j) or ""
+                if fx_name in jname and m.jnt_type[j] in (2, 3):
+                    qadr = m.jnt_qposadr[j]
+                    lo, hi = float(m.jnt_range[j][0]), float(m.jnt_range[j][1])
+                    if hi > lo + 1e-6:
+                        fracs.append(float((d.qpos[qadr] - lo) / (hi - lo)))
+            if fracs:
+                return round(float(np.mean(fracs)), 4)
+        except Exception:
+            pass
+        return None
+
+    def world_graph(self) -> Dict[str, Any]:
+        ep_meta = self.env.get_ep_meta() if hasattr(self.env, "get_ep_meta") else {}
+        fixtures: List[Dict[str, Any]] = []
+        for fname, fx in getattr(self.env, "fixtures", {}).items():
+            pos = getattr(fx, "pos", None)
+            size = getattr(fx, "size", None)
+            door_frac = self._get_fixture_door_fraction(fname, fx)
+            fixtures.append({
+                "id": str(fname),
+                "type": fx.__class__.__name__,
+                "position": [round(float(v), 4) for v in pos] if pos is not None else None,
+                "size": [round(float(v), 4) for v in size] if size is not None else None,
+                "door_open_fraction": door_frac,
+                "articulated": door_frac is not None,
+            })
+
+        objects: List[Dict[str, Any]] = []
+        for oname, obj in getattr(self.env, "objects", {}).items():
+            pos = self._get_object_pos(oname)
+            objects.append({
+                "id": str(oname),
+                "category": getattr(obj, "name", str(oname)),
+                "class": obj.__class__.__name__,
+                "source": "robocasa_hybrid",
+                "position": pos,
+                "movable": True,
+            })
+
+        robot_state = {
+            "robot": self.robot,
+            "base_pos": [round(float(v), 4) for v in self.obs.get("robot0_base_pos", [0, 0, 0])],
+            "eef_pos": [round(float(v), 4) for v in self.obs.get("robot0_eef_pos", [0, 0, 0])],
+        }
+
+        return {
+            "schema": "world_spec.v3",
+            "backend": "robocasa_1.0.1",
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "task": self.task,
+            "task_language": ep_meta.get("lang", ""),
+            "layout_id": int(getattr(self.env, "layout_id", self.layout_id)),
+            "style_id": int(getattr(self.env, "style_id", self.style_id)),
+            "seed": self.seed,
+            "obj_registries": self.obj_registries,
+            "robot": robot_state,
+            "num_fixtures": len(fixtures),
+            "num_objects": len(objects),
+            "fixtures": fixtures,
+            "objects": objects,
+            "snapshots": sorted(self.snapshots.keys()),
+            "edit_count": len(self.edit_history),
+            "verification": self.last_verification,
+        }
+
+    def snapshot(self, label: str) -> Dict[str, Any]:
+        state = self.env.sim.get_state()
+        graph = self.world_graph()
+        self.snapshots[label] = {
+            "label": label,
+            "revision": self.revision,
+            "qpos": np.array(state.qpos, dtype=np.float64).copy(),
+            "qvel": np.array(state.qvel, dtype=np.float64).copy(),
+            "time": float(state.time),
+            "graph": copy.deepcopy(graph),
+        }
+        return {"ok": True, "world_id": self.world_id, "label": label, "revision": self.revision}
+
+    def restore(self, label: str) -> Dict[str, Any]:
+        if label not in self.snapshots:
+            return {"ok": False, "error": f"Snapshot '{label}' not found. Available: {sorted(self.snapshots.keys())}"}
+        snap = self.snapshots[label]
+        st = self.env.sim.get_state()
+        st.qpos[:] = snap["qpos"]
+        st.qvel[:] = snap["qvel"]
+        st.time = snap["time"]
+        self.env.sim.set_state(st)
+        self.env.sim.forward()
+        self._settle(2)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "restore", "label": label})
+        return {"ok": True, "world_id": self.world_id, "restored_label": label, "revision": self.revision}
+
+    def diff_world(self, label_a: str, label_b: Optional[str] = None) -> Dict[str, Any]:
+        if label_a not in self.snapshots:
+            return {"ok": False, "error": f"Snapshot '{label_a}' not found"}
+        ga = self.snapshots[label_a]["graph"]
+        gb = self.snapshots[label_b]["graph"] if (label_b and label_b in self.snapshots) else self.world_graph()
+        obj_a = {o["id"]: o["position"] for o in ga["objects"]}
+        obj_b = {o["id"]: o["position"] for o in gb["objects"]}
+        moved_objects = []
+        for oid in sorted(set(obj_a) | set(obj_b)):
+            pa, pb = obj_a.get(oid), obj_b.get(oid)
+            if pa and pb:
+                delta = [round(pb[i] - pa[i], 4) for i in range(3)]
+                dist_mm = round(float(np.linalg.norm(delta)) * 1000.0, 2)
+                if dist_mm > 1.0:
+                    moved_objects.append({"id": oid, "from": pa, "to": pb, "delta_m": delta, "dist_mm": dist_mm})
+        fx_a = {f["id"]: f["door_open_fraction"] for f in ga["fixtures"]}
+        fx_b = {f["id"]: f["door_open_fraction"] for f in gb["fixtures"]}
+        changed_fixtures = []
+        for fid in sorted(set(fx_a) | set(fx_b)):
+            va, vb = fx_a.get(fid), fx_b.get(fid)
+            if va is not None and vb is not None and abs(vb - va) > 0.01:
+                changed_fixtures.append({"id": fid, "from_fraction": va, "to_fraction": vb, "delta": round(vb - va, 4)})
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "from": label_a,
+            "to": label_b or "current",
+            "moved_objects": moved_objects,
+            "changed_fixtures": changed_fixtures,
+        }
+
+    def move_object(
+        self,
+        object_id: str,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        z: Optional[float] = None,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        relation: Optional[str] = None,
+        anchor_id: Optional[str] = None,
+        distance_m: float = 0.12,
+        settle_steps: int = 10,
+    ) -> Dict[str, Any]:
+        if object_id not in self.env.objects:
+            return {"ok": False, "error": f"Object '{object_id}' not found. Available: {list(self.env.objects.keys())}"}
+        obj = self.env.objects[object_id]
+        jname = obj.joints[0] if getattr(obj, "joints", None) else None
+        if not jname:
+            return {"ok": False, "error": f"Object '{object_id}' has no freejoint"}
+
+        qpos = np.array(self.env.sim.data.get_joint_qpos(jname), dtype=np.float64).copy()
+        old_pos = qpos[:3].copy()
+
+        if relation and anchor_id:
+            apos = self._get_object_pos(anchor_id)
+            if apos is None and anchor_id in self.env.fixtures:
+                apos = list(self.env.fixtures[anchor_id].pos)
+            if apos is None:
+                return {"ok": False, "error": f"Anchor '{anchor_id}' not found"}
+            R = _base_R(self.obs)
+            dir_b = {
+                "left_of": np.array([0.0, 1.0, 0.0]),
+                "right_of": np.array([0.0, -1.0, 0.0]),
+                "behind": np.array([1.0, 0.0, 0.0]),
+                "front_of": np.array([-1.0, 0.0, 0.0]),
+                "in_front_of": np.array([-1.0, 0.0, 0.0]),
+            }.get(relation)
+            if dir_b is None:
+                return {"ok": False, "error": f"Unsupported relation '{relation}'"}
+            offset_w = R @ (dir_b * float(distance_m))
+            new_pos = np.array([apos[0] + offset_w[0], apos[1] + offset_w[1], old_pos[2] + dz], dtype=np.float64)
+        else:
+            new_pos = np.array([
+                float(x) if x is not None else old_pos[0] + float(dx),
+                float(y) if y is not None else old_pos[1] + float(dy),
+                float(z) if z is not None else old_pos[2] + float(dz),
+            ], dtype=np.float64)
+
+        qpos[:3] = new_pos
+        self.env.sim.data.set_joint_qpos(jname, qpos)
+        self.env.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
+        self.env.sim.forward()
+        self._settle(settle_steps)
+
+        final_pos = self._get_object_pos(object_id)
+        self.revision += 1
+        self.edit_history.append({
+            "rev": self.revision,
+            "op": "move_object",
+            "object_id": object_id,
+            "old_pos": [round(float(v), 4) for v in old_pos],
+            "target_pos": [round(float(v), 4) for v in new_pos],
+            "final_pos": final_pos,
+            "relation": relation,
+            "anchor_id": anchor_id,
+        })
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "object_id": object_id,
+            "old_pos": [round(float(v), 4) for v in old_pos],
+            "final_pos": final_pos,
+            "settled_drift_mm": round(float(np.linalg.norm(np.array(final_pos) - new_pos)) * 1000.0, 2) if final_pos else None,
+        }
+
+    def set_fixture_state(self, fixture_id: str, open_fraction: float = 0.75, settle_steps: int = 8) -> Dict[str, Any]:
+        fx = self.env.fixtures.get(fixture_id)
+        resolved_id = fixture_id
+        if fx is None:
+            matches = [k for k in self.env.fixtures if fixture_id.lower() in k.lower()]
+            if len(matches) == 1:
+                resolved_id = matches[0]
+                fx = self.env.fixtures[resolved_id]
+            elif matches:
+                art = [k for k in matches if self._get_fixture_door_fraction(k, self.env.fixtures[k]) is not None]
+                resolved_id = art[0] if art else matches[0]
+                fx = self.env.fixtures[resolved_id]
+        if fx is None:
+            return {"ok": False, "error": f"Fixture '{fixture_id}' not found"}
+
+        frac = float(np.clip(open_fraction, 0.0, 1.0))
+        before = self._get_fixture_door_fraction(resolved_id, fx)
+        applied = False
+        if hasattr(fx, "set_door_state"):
+            try:
+                fx.set_door_state(min=frac, max=frac, env=self.env, rng=np.random.default_rng(0))
+                applied = True
+            except Exception:
+                pass
+        if not applied:
+            m = self.env.sim.model
+            d = self.env.sim.data
+            for j in range(m.njnt):
+                jname = m.joint_id2name(j) or ""
+                if resolved_id in jname and m.jnt_type[j] in (2, 3):
+                    qadr = m.jnt_qposadr[j]
+                    lo, hi = float(m.jnt_range[j][0]), float(m.jnt_range[j][1])
+                    if hi > lo + 1e-6:
+                        d.qpos[qadr] = lo + frac * (hi - lo)
+                        applied = True
+        if not applied:
+            return {"ok": False, "error": f"Fixture '{resolved_id}' has no controllable door/drawer joints"}
+
+        self.env.sim.forward()
+        self._settle(settle_steps)
+        after = self._get_fixture_door_fraction(resolved_id, fx)
+        self.revision += 1
+        self.edit_history.append({
+            "rev": self.revision,
+            "op": "set_fixture_state",
+            "fixture_id": resolved_id,
+            "requested_fraction": frac,
+            "before": before,
+            "after": after,
+        })
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "fixture_id": resolved_id,
+            "before_fraction": before,
+            "after_fraction": after,
+        }
+
+    def observe(self, tag: str = "obs", include_b64: bool = True) -> Dict[str, Any]:
+        self._settle(1)
+        pil_imgs = []
+        saved = {}
+        for cam, _ in CAMERAS:
+            key = f"{cam}_image"
+            if key in self.obs:
+                img = np.flipud(self.obs[key]).copy()
+                im = Image.fromarray(img)
+                p = self.work_dir / f"{tag}_rev{self.revision}_{cam}.png"
+                im.save(p)
+                saved[cam] = str(p)
+                pil_imgs.append(im)
+        panel_path = ""
+        b64 = ""
+        if pil_imgs:
+            w = sum(im.width for im in pil_imgs)
+            h = max(im.height for im in pil_imgs)
+            panel = Image.new("RGB", (w, h))
+            x = 0
+            for im in pil_imgs:
+                panel.paste(im, (x, 0))
+                x += im.width
+            pp = self.work_dir / f"{tag}_rev{self.revision}_panel.png"
+            panel.save(pp)
+            panel_path = str(pp)
+            if include_b64:
+                sm = panel.copy()
+                sm.thumbnail((1024, 512))
+                buf = io.BytesIO()
+                sm.save(buf, format="JPEG", quality=82)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        res = {
+            "ok": bool(panel_path),
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "images": saved,
+            "panel_path": panel_path,
+        }
+        if b64:
+            res["_image_b64"] = b64
+        return res
+
+    def verify_6layer(
+        self,
+        required_objects: Optional[List[str]] = None,
+        required_fixtures: Optional[List[str]] = None,
+        run_execution_check: bool = False,
+    ) -> Dict[str, Any]:
+        graph = self.world_graph()
+        obj_ids = [o["id"] for o in graph["objects"]]
+        fx_ids = [f["id"] for f in graph["fixtures"]]
+        missing_sem = []
+        for req in (required_objects or []):
+            if not any(req.lower() in oid.lower() for oid in obj_ids):
+                missing_sem.append(f"object:{req}")
+        for req in (required_fixtures or []):
+            if not any(req.lower() in fid.lower() for fid in fx_ids):
+                missing_sem.append(f"fixture:{req}")
+        g1_semantic = len(missing_sem) == 0 and len(obj_ids) > 0 and len(fx_ids) > 0
+
+        spatial_issues = []
+        positions = []
+        for o in graph["objects"]:
+            p = o["position"]
+            if p is None or any(not np.isfinite(v) for v in p):
+                spatial_issues.append(f"{o['id']}:non_finite")
+            elif p[2] < 0.45:
+                spatial_issues.append(f"{o['id']}:fell_to_floor(z={p[2]})")
+            else:
+                positions.append((o["id"], np.array(p)))
+        for i in range(len(positions)):
+            for j in range(i + 1, len(positions)):
+                d_mm = float(np.linalg.norm(positions[i][1] - positions[j][1])) * 1000.0
+                if d_mm < 20.0:
+                    spatial_issues.append(f"overlap:{positions[i][0]}-{positions[j][0]}({d_mm:.1f}mm)")
+        g2_spatial = len(spatial_issues) == 0
+
+        self._settle(5)
+        max_vel = 0.0
+        for oname, obj in self.env.objects.items():
+            if getattr(obj, "joints", None):
+                qv = np.asarray(self.env.sim.data.get_joint_qvel(obj.joints[0]), dtype=np.float64)
+                max_vel = max(max_vel, float(np.linalg.norm(qv[:3])))
+        qpos_finite = bool(np.all(np.isfinite(self.env.sim.data.qpos)))
+        g3_physics = qpos_finite and (max_vel < 0.08)
+
+        art_fxs = [f for f in graph["fixtures"] if f["articulated"]]
+        g4_functional = len(art_fxs) > 0
+
+        reach_issues = []
+        bp = np.asarray(self.obs["robot0_base_pos"], dtype=np.float64)
+        for oid, pos in positions:
+            if oid == "obj" or len(positions) == 1:
+                xy_dist = float(np.linalg.norm(pos[:2] - bp[:2]))
+                if xy_dist > 2.5:
+                    reach_issues.append(f"{oid}:too_far({xy_dist:.2f}m)")
+                if not (0.55 <= pos[2] <= 1.85):
+                    reach_issues.append(f"{oid}:z_out_of_envelope({pos[2]:.2f}m)")
+        g5_reachable = len(reach_issues) == 0
+
+        exec_ok = self.last_execution_ok
+        if run_execution_check:
+            self.snapshot("__g6_pre_exec__")
+            try:
+                ok_exec, _, _ = self._execute_current_world_episode(record=False)
+                exec_ok = bool(ok_exec)
+                self.last_execution_ok = exec_ok
+            finally:
+                self.restore("__g6_pre_exec__")
+                self.snapshots.pop("__g6_pre_exec__", None)
+
+        all_env_valid = bool(g1_semantic and g2_spatial and g3_physics and g4_functional and g5_reachable)
+        report = {
+            "ok": all_env_valid and (exec_ok if run_execution_check else True),
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "semantic_valid": g1_semantic,
+            "spatial_valid": g2_spatial,
+            "physics_valid": g3_physics,
+            "functional_valid": g4_functional,
+            "reachable": g5_reachable,
+            "execution_success": exec_ok,
+            "dataset_accepted": bool(self.last_dataset_dir),
+            "diagnostics": {
+                "missing_semantic": missing_sem,
+                "spatial_issues": spatial_issues,
+                "max_object_vel_mps": round(max_vel, 5),
+                "articulated_fixtures_count": len(art_fxs),
+                "reach_issues": reach_issues,
+            },
+        }
+        self.last_verification = report
+        return report
+
+    def _execute_current_world_episode(self, record: bool = True) -> Tuple[bool, Optional[EpisodeRecorder], Dict[str, Any]]:
+        rec = EpisodeRecorder(self.env)
+        obs = self.obs
+        obj_p = np.array(obs["obj_pos"], dtype=float).copy()
+        dest_p, drop_dz = _get_destination_pos(self.env, self.task)
+
+        obs = _move_base_to_xy(rec, obs, obj_p[:2], grip=-1.0, standoff=0.46)
+        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.14]), grip=-1.0)
+        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, -0.010]), grip=-1.0)
+        obs = _hold_grip(rec, obs, grip=1.0, steps=22)
+        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.24]), grip=1.0)
+        lifted_m = float(obs["obj_pos"][2] - obj_p[2])
+
+        obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.46)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.22]), grip=1.0)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], dest_p[2] + drop_dz]), grip=1.0)
+        obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.24]), grip=-1.0, max_steps=35)
+        self.obs = obs
+
+        ok = bool(self.env._check_success())
+        meta = {
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "task": self.task,
+            "lang": self.env.get_ep_meta().get("lang", self.task),
+            "layout_id": int(getattr(self.env, "layout_id", self.layout_id)),
+            "style_id": int(getattr(self.env, "style_id", self.style_id)),
+            "lifted_m": round(lifted_m, 4),
+            "steps": len(rec.actions),
+            "success": ok,
+        }
+        return ok, (rec if record else None), meta
+
+    def collect_from_world(self, out_dir: str, restore_after: bool = True) -> Dict[str, Any]:
+        snap_key = "__pre_collect__"
+        self.snapshot(snap_key)
+        pre_graph = self.world_graph()
+        try:
+            ok, rec, meta = self._execute_current_world_episode(record=True)
+            self.last_execution_ok = bool(ok)
+            out_p = Path(out_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            (out_p / "world_spec_v3.json").write_text(json.dumps(pre_graph, ensure_ascii=False, indent=2), encoding="utf-8")
+            info = {}
+            if ok and rec is not None:
+                lerobot_dir = out_p / "lerobot_v21"
+                info = export_lerobot_v21(lerobot_dir, [(rec, meta)])
+                self.last_dataset_dir = str(lerobot_dir)
+            return {
+                "ok": ok,
+                "world_id": self.world_id,
+                "revision": pre_graph["revision"],
+                "meta": meta,
+                "world_spec_path": str(out_p / "world_spec_v3.json"),
+                "lerobot_dir": self.last_dataset_dir if ok else "",
+                "lerobot_info": info,
+            }
+        finally:
+            if restore_after:
+                self.restore(snap_key)
+                self.snapshots.pop(snap_key, None)
+
+
+class WorldManager:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._worlds: Dict[str, LiveWorld] = {}
+
+    def handle(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            if action == "health":
+                return {"ok": True, "active_worlds": sorted(self._worlds.keys())}
+            if action == "create_world":
+                return self._create_world(payload)
+            if action == "close_world":
+                wid = payload["world_id"]
+                w = self._worlds.pop(wid, None)
+                if w is not None:
+                    w.env.close()
+                return {"ok": True, "closed": wid}
+
+            wid = payload.get("world_id")
+            if not wid or wid not in self._worlds:
+                return {"ok": False, "error": f"Unknown world_id '{wid}'. Active: {sorted(self._worlds.keys())}"}
+            w = self._worlds[wid]
+
+            if action == "get_world_graph":
+                return {"ok": True, "world_graph": w.world_graph()}
+            if action == "snapshot":
+                return w.snapshot(payload["label"])
+            if action == "restore":
+                return w.restore(payload["label"])
+            if action == "diff_world":
+                return w.diff_world(payload["label_a"], payload.get("label_b"))
+            if action == "move_object":
+                return w.move_object(
+                    object_id=payload["object_id"],
+                    x=payload.get("x"),
+                    y=payload.get("y"),
+                    z=payload.get("z"),
+                    dx=float(payload.get("dx", 0.0)),
+                    dy=float(payload.get("dy", 0.0)),
+                    dz=float(payload.get("dz", 0.0)),
+                    relation=payload.get("relation"),
+                    anchor_id=payload.get("anchor_id"),
+                    distance_m=float(payload.get("distance_m", 0.12)),
+                    settle_steps=int(payload.get("settle_steps", 10)),
+                )
+            if action == "set_fixture_state":
+                return w.set_fixture_state(
+                    fixture_id=payload["fixture_id"],
+                    open_fraction=float(payload.get("open_fraction", 0.75)),
+                    settle_steps=int(payload.get("settle_steps", 8)),
+                )
+            if action == "observe":
+                return w.observe(tag=str(payload.get("tag", "obs")), include_b64=bool(payload.get("include_b64", True)))
+            if action == "verify_6layer":
+                return w.verify_6layer(
+                    required_objects=payload.get("required_objects"),
+                    required_fixtures=payload.get("required_fixtures"),
+                    run_execution_check=bool(payload.get("run_execution_check", False)),
+                )
+            if action == "collect_from_world":
+                return w.collect_from_world(
+                    out_dir=payload["out_dir"],
+                    restore_after=bool(payload.get("restore_after", True)),
+                )
+            return {"ok": False, "error": f"Unknown action: {action}"}
+
+    def _create_world(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import robosuite
+        import robocasa  # noqa: F401
+        from robosuite.controllers import load_composite_controller_config
+
+        wid = str(payload.get("world_id") or f"world_{int(time.time())}")
+        if wid in self._worlds:
+            self._worlds.pop(wid).env.close()
+
+        task = str(payload.get("task", "PickPlaceCounterToSink"))
+        robot = str(payload.get("robot", "PandaOmron"))
+        lid = int(payload.get("layout_id", -1))
+        sid = int(payload.get("style_id", -1))
+        seed = int(payload.get("seed", 42))
+        regs_raw = payload.get("obj_registries", "objaverse,lightwheel")
+        regs = tuple(r.strip() for r in str(regs_raw).split(",") if r.strip())
+        w_px = int(payload.get("width", 256))
+        h_px = int(payload.get("height", 256))
+        work_dir = Path(payload.get("work_dir") or f"/tmp/robocasa_worlds/{wid}")
+
+        ctrl = load_composite_controller_config(robot=robot)
+        kwargs: Dict[str, Any] = dict(
+            env_name=task,
+            robots=robot,
+            controller_configs=ctrl,
+            has_renderer=False,
+            has_offscreen_renderer=True,
+            use_camera_obs=True,
+            camera_names=[c for c, _ in CAMERAS],
+            camera_widths=w_px,
+            camera_heights=h_px,
+            obj_registries=regs,
+            seed=seed,
+            ignore_done=True,
+            translucent_robot=False,
+        )
+        if lid >= 0:
+            kwargs["layout_ids"] = lid
+        if sid >= 0:
+            kwargs["style_ids"] = sid
+
+        env = robosuite.make(**kwargs)
+        obs = env.reset()
+        lw = LiveWorld(
+            world_id=wid,
+            task=task,
+            robot=robot,
+            env=env,
+            obs=obs,
+            layout_id=int(getattr(env, "layout_id", lid)),
+            style_id=int(getattr(env, "style_id", sid)),
+            seed=seed,
+            obj_registries=regs,
+            work_dir=work_dir,
+        )
+        lw._settle(5)
+        lw.snapshot("init")
+        self._worlds[wid] = lw
+        obs_res = lw.observe(tag="init", include_b64=bool(payload.get("include_b64", True)))
+        return {
+            "ok": True,
+            "world_id": wid,
+            "world_graph": lw.world_graph(),
+            "panel_path": obs_res.get("panel_path", ""),
+            "_image_b64": obs_res.get("_image_b64", ""),
+        }
+
+
+def make_handler(mgr: WorldManager):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code: int, obj: Dict[str, Any]):
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, mgr.handle("health", {}))
+            else:
+                self._send(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            action = self.path.lstrip("/")
+            clen = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(clen) if clen > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                res = mgr.handle(action, payload)
+                self._send(200, res)
+            except Exception as exc:
+                self._send(500, {"ok": False, "error": str(exc), "traceback": traceback.format_exc()[-1500:]})
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8125)
+    args = ap.parse_args()
+    mgr = WorldManager()
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(mgr))
+    print(f"ROBOCASA_WORLD_SERVER_LISTENING http://{args.host}:{args.port}", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

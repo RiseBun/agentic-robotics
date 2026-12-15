@@ -350,6 +350,125 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "rc_create_world",
+            "description": "Create a PERSISTENT live RoboCasa full kitchen on the World Server so you can continuously move objects, open/close doors, snapshot, rollback, verify (G1-G6), and collect data from THIS EXACT world.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "default": "PickPlaceCounterToSink"},
+                    "layout_id": {"type": "integer", "default": -1},
+                    "style_id": {"type": "integer", "default": -1},
+                    "seed": {"type": "integer", "default": 42},
+                    "robot": {"type": "string", "default": "PandaOmron"},
+                    "obj_registries": {"type": "string", "default": "objaverse,lightwheel"},
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_get_world_graph",
+            "description": "Read the live unified WorldSpec 3.0 scene graph (all fixtures with door/drawer open fractions, all movable objects with 3D positions, robot pose, snapshots).",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_move_object",
+            "description": "Move a movable object inside the live RoboCasa kitchen by relative offset (dx,dy,dz), absolute (x,y,z), or semantic relation (left_of/right_of/front_of/behind anchor_id) and settle physics.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "object_id": {"type": "string"},
+                    "dx": {"type": "number", "default": 0.0},
+                    "dy": {"type": "number", "default": 0.0},
+                    "dz": {"type": "number", "default": 0.0},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "z": {"type": "number"},
+                    "relation": {"type": "string", "enum": ["left_of", "right_of", "front_of", "behind"]},
+                    "anchor_id": {"type": "string"},
+                    "distance_m": {"type": "number", "default": 0.12},
+                },
+                "required": ["object_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_set_fixture_state",
+            "description": "Open or close a door/drawer/microwave/fridge fixture in the live kitchen to an exact fraction in [0.0, 1.0].",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fixture_id": {"type": "string"},
+                    "open_fraction": {"type": "number", "default": 0.75},
+                },
+                "required": ["fixture_id", "open_fraction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_snapshot",
+            "description": "Save an exact MuJoCo state snapshot of the live kitchen for rollback or counterfactual diffing.",
+            "parameters": {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_restore",
+            "description": "Restore the live kitchen to a previously saved snapshot label.",
+            "parameters": {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_diff_world",
+            "description": "Compute exact numerical diff (moved objects in mm + changed fixture door fractions) between two snapshots (or snapshot vs current).",
+            "parameters": {
+                "type": "object",
+                "properties": {"label_a": {"type": "string"}, "label_b": {"type": "string"}},
+                "required": ["label_a"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_verify_6layer",
+            "description": "Run independent 6-layer verification (G1 semantic, G2 spatial, G3 physics stability, G4 functional articulation, G5 robot reachability, optional G6 execution check) on the live kitchen.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "required_objects": {"type": "array", "items": {"type": "string"}},
+                    "required_fixtures": {"type": "array", "items": {"type": "string"}},
+                    "run_execution_check": {"type": "boolean", "default": False},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_collect_data",
+            "description": "Collect a verified mobile-arm LeRobot v2.1 trajectory directly on THIS EXACT edited live kitchen (saves world_spec_v3.json alongside the dataset).",
+            "parameters": {
+                "type": "object",
+                "properties": {"out_subdir": {"type": "string", "default": "exact_world_dataset"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_skill_memory",
             "description": "Save the verified world design and lessons learned into persistent SkillMemoryBank (call ONLY after verify_physics passes).",
             "parameters": {
@@ -473,19 +592,31 @@ class EUAWorldToolbox:
         self.spatial_constraints: list[SpatialConstraint] = []
 
     def acceptance(self):
+        rc_wid = getattr(self, "active_robocasa_world_id", None)
+        if rc_wid and not self.world.objects and not self.world.fixtures:
+            v = getattr(self, "last_robocasa_verification", None) or {}
+            checks = ["semantic_valid", "spatial_valid", "physics_valid", "functional_valid", "reachable"]
+            missing = [k for k in checks if not v.get(k)]
+            return {
+                "ok": len(missing) == 0 and bool(v.get("ok")),
+                "mode": "robocasa_persistent_world_v3",
+                "world_id": rc_wid,
+                "revision": v.get("revision", self.revision),
+                "semantic_valid": bool(v.get("semantic_valid")),
+                "spatial_valid": bool(v.get("spatial_valid")),
+                "physics_valid": bool(v.get("physics_valid")),
+                "functional_valid": bool(v.get("functional_valid")),
+                "reachable": bool(v.get("reachable")),
+                "execution_success": bool(v.get("execution_success")),
+                "dataset_accepted": bool(v.get("dataset_accepted")),
+                "missing": missing,
+            }
         rc = getattr(self, "last_robocasa_env", None)
         if rc and rc.get("ok") and not self.world.objects and not self.world.fixtures:
-            sc = rc.get("scene") or {}
             return {
-                "ok": True,
-                "mode": "robocasa_full_kitchen",
-                "revision": self.revision,
-                "task": rc.get("task"),
-                "layout_id": sc.get("layout_id"),
-                "style_id": sc.get("style_id"),
-                "num_fixtures": sc.get("num_fixtures", 0),
-                "num_objects": sc.get("num_objects", 0),
-                "missing": [],
+                "ok": False,
+                "mode": "robocasa_unverified",
+                "missing": ["verify_6layer"],
             }
         task = self.world.task
         missing = []
@@ -563,6 +694,14 @@ class EUAWorldToolbox:
         return None
 
     def _compile_spec_file(self, tag: str = "live") -> Path:
+        rc_wid = getattr(self, "active_robocasa_world_id", None)
+        if rc_wid and not self.world.objects and not self.world.fixtures:
+            from agentic_cap.eua_v2.robocasa_bridge import rc_get_world_graph
+            g = rc_get_world_graph(rc_wid)
+            out_path = self.work_dir / f"{self.world.world_id}_{tag}_spec.json"
+            payload = g.get("world_graph") if g.get("ok") else {"schema": "world_spec.v3", "world_id": rc_wid, "error": g.get("error")}
+            out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            return out_path
         spec = self.world.to_scene_factory_spec()
         if not spec.get("goal") and tag != "final" and len(spec.get("objects", [])) >= 2:
             spec["goal"] = {
@@ -1215,6 +1354,116 @@ class EUAWorldToolbox:
                     res["_image_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
                 except Exception:
                     pass
+        return res
+
+    def tool_rc_create_world(
+        self,
+        task: str = "PickPlaceCounterToSink",
+        layout_id: int = -1,
+        style_id: int = -1,
+        seed: int = 42,
+        robot: str = "PandaOmron",
+        obj_registries: str = "objaverse,lightwheel",
+    ) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_create_world
+        wid = self.world.world_id
+        res = rc_create_world(
+            world_id=wid,
+            work_dir=str(self.work_dir / f"rc_{wid}"),
+            task=task,
+            layout_id=int(layout_id),
+            style_id=int(style_id),
+            seed=int(seed),
+            robot=robot,
+            obj_registries=obj_registries,
+        )
+        if res.get("ok"):
+            self.active_robocasa_world_id = wid
+            self.last_robocasa_verification = None
+            if res.get("panel_path"):
+                self.rendered_images.append(res["panel_path"])
+        return res
+
+    def tool_rc_get_world_graph(self) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_get_world_graph
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world. Call rc_create_world first."}
+        return rc_get_world_graph(wid)
+
+    def tool_rc_move_object(
+        self,
+        object_id: str,
+        x: float | None = None,
+        y: float | None = None,
+        z: float | None = None,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.0,
+        relation: str | None = None,
+        anchor_id: str | None = None,
+        distance_m: float = 0.12,
+    ) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_move_object
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        self.last_robocasa_verification = None
+        return rc_move_object(wid, object_id, x=x, y=y, z=z, dx=dx, dy=dy, dz=dz, relation=relation, anchor_id=anchor_id, distance_m=distance_m)
+
+    def tool_rc_set_fixture_state(self, fixture_id: str, open_fraction: float = 0.75) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_set_fixture_state
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        self.last_robocasa_verification = None
+        return rc_set_fixture_state(wid, fixture_id, open_fraction=float(open_fraction))
+
+    def tool_rc_snapshot(self, label: str) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_snapshot
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        return rc_snapshot(wid, label)
+
+    def tool_rc_restore(self, label: str) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_restore
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        self.last_robocasa_verification = None
+        return rc_restore(wid, label)
+
+    def tool_rc_diff_world(self, label_a: str, label_b: str | None = None) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_diff_world
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        return rc_diff_world(wid, label_a, label_b)
+
+    def tool_rc_verify_6layer(
+        self,
+        required_objects: list[str] | None = None,
+        required_fixtures: list[str] | None = None,
+        run_execution_check: bool = False,
+    ) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_verify_6layer
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        res = rc_verify_6layer(wid, required_objects=required_objects, required_fixtures=required_fixtures, run_execution_check=bool(run_execution_check))
+        self.last_robocasa_verification = res
+        return res
+
+    def tool_rc_collect_data(self, out_subdir: str = "exact_world_dataset") -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import rc_collect_from_world
+        wid = getattr(self, "active_robocasa_world_id", None)
+        if not wid:
+            return {"ok": False, "error": "No active RoboCasa world."}
+        res = rc_collect_from_world(wid, out_dir=str(self.work_dir / out_subdir), restore_after=True)
+        if res.get("ok") and isinstance(getattr(self, "last_robocasa_verification", None), dict):
+            self.last_robocasa_verification["execution_success"] = True
+            self.last_robocasa_verification["dataset_accepted"] = True
         return res
 
     def tool_save_skill_memory(

@@ -1,16 +1,20 @@
-"""Subprocess bridge exposing isolated RoboCasa 1.0.1 full kitchens to EUA 3.0."""
+"""Client bridge exposing persistent RoboCasa World Server (EUA 3.1) + catalog worker."""
 from __future__ import annotations
 
 import json
 import os
 import subprocess
+import time
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 DEFAULT_ROBOCASA_PYTHON = os.environ.get(
     "ROBOCASA_PYTHON", "/home/li/projects/robocasa-ws/.venv/bin/python"
 )
+ROBOCASA_SERVER_URL = os.environ.get("ROBOCASA_WORLD_SERVER_URL", "http://127.0.0.1:8125").rstrip("/")
 WORKER_PATH = Path(__file__).resolve().parent / "robocasa_worker.py"
+SERVER_PATH = Path(__file__).resolve().parent / "robocasa_world_server.py"
 
 
 def _run_worker(args: list[str], timeout: int = 180) -> Dict[str, Any]:
@@ -20,28 +24,16 @@ def _run_worker(args: list[str], timeout: int = 180) -> Dict[str, Any]:
     cmd = [py, str(WORKER_PATH), *args]
     env = os.environ.copy()
     env.setdefault("MUJOCO_GL", "egl")
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=env,
-    )
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     out = proc.stdout or ""
-    s_tok = "__ROBOCASA_JSON_START__"
-    e_tok = "__ROBOCASA_JSON_END__"
+    s_tok, e_tok = "__ROBOCASA_JSON_START__", "__ROBOCASA_JSON_END__"
     if s_tok in out and e_tok in out:
         payload = out.split(s_tok, 1)[1].split(e_tok, 1)[0].strip()
         try:
             return json.loads(payload)
         except Exception as exc:
-            return {"ok": False, "error": f"JSON parse failed: {exc}", "stdout": out[-1000:], "stderr": proc.stderr[-1000:]}
-    return {
-        "ok": False,
-        "error": f"Worker exited with code {proc.returncode}",
-        "stdout": out[-1000:],
-        "stderr": (proc.stderr or "")[-1000:],
-    }
+            return {"ok": False, "error": f"JSON parse failed: {exc}"}
+    return {"ok": False, "error": f"Worker exited {proc.returncode}", "stderr": (proc.stderr or "")[-800:]}
 
 
 def query_robocasa_catalog(query: str = "", limit: int = 40) -> Dict[str, Any]:
@@ -50,12 +42,12 @@ def query_robocasa_catalog(query: str = "", limit: int = 40) -> Dict[str, Any]:
 
 def build_robocasa_kitchen(
     out_dir: str,
-    task: str = "PnPCounterToCab",
+    task: str = "OpenCabinet",
     robot: str = "PandaOmron",
-    layout_id: int = 0,
-    style_id: int = 0,
+    layout_id: int = -1,
+    style_id: int = -1,
     seed: int = 42,
-    obj_registries: str = "lightwheel",
+    obj_registries: str = "objaverse,lightwheel",
     width: int = 512,
     height: int = 384,
     settle_steps: int = 5,
@@ -76,3 +68,170 @@ def build_robocasa_kitchen(
         ],
         timeout=180,
     )
+
+
+def ensure_world_server() -> bool:
+    try:
+        with urllib.request.urlopen(f"{ROBOCASA_SERVER_URL}/health", timeout=2) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+    # Auto-launch persistent world server if not running
+    py = DEFAULT_ROBOCASA_PYTHON
+    if not Path(py).exists() or not SERVER_PATH.exists():
+        return False
+    log_f = open("/tmp/robocasa_world_server.log", "ab")
+    subprocess.Popen(
+        [py, str(SERVER_PATH), "--port", ROBOCASA_SERVER_URL.rsplit(":", 1)[-1]],
+        stdout=log_f,
+        stderr=log_f,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    for _ in range(20):
+        time.sleep(0.5)
+        try:
+            with urllib.request.urlopen(f"{ROBOCASA_SERVER_URL}/health", timeout=2) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def _post_world(action: str, payload: Dict[str, Any], timeout: int = 240) -> Dict[str, Any]:
+    if not ensure_world_server():
+        return {"ok": False, "error": f"RoboCasa World Server unreachable at {ROBOCASA_SERVER_URL}"}
+    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        f"{ROBOCASA_SERVER_URL}/{action}",
+        data=raw,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        return {"ok": False, "error": f"WorldServer '{action}' failed: {exc}"}
+
+
+def rc_create_world(
+    world_id: str,
+    work_dir: str,
+    task: str = "PickPlaceCounterToSink",
+    layout_id: int = -1,
+    style_id: int = -1,
+    seed: int = 42,
+    robot: str = "PandaOmron",
+    obj_registries: str = "objaverse,lightwheel",
+    width: int = 256,
+    height: int = 256,
+) -> Dict[str, Any]:
+    return _post_world(
+        "create_world",
+        {
+            "world_id": world_id,
+            "work_dir": work_dir,
+            "task": task,
+            "layout_id": layout_id,
+            "style_id": style_id,
+            "seed": seed,
+            "robot": robot,
+            "obj_registries": obj_registries,
+            "width": width,
+            "height": height,
+        },
+        timeout=180,
+    )
+
+
+def rc_get_world_graph(world_id: str) -> Dict[str, Any]:
+    return _post_world("get_world_graph", {"world_id": world_id}, timeout=30)
+
+
+def rc_move_object(
+    world_id: str,
+    object_id: str,
+    x: Optional[float] = None,
+    y: Optional[float] = None,
+    z: Optional[float] = None,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.0,
+    relation: Optional[str] = None,
+    anchor_id: Optional[str] = None,
+    distance_m: float = 0.12,
+) -> Dict[str, Any]:
+    return _post_world(
+        "move_object",
+        {
+            "world_id": world_id,
+            "object_id": object_id,
+            "x": x,
+            "y": y,
+            "z": z,
+            "dx": dx,
+            "dy": dy,
+            "dz": dz,
+            "relation": relation,
+            "anchor_id": anchor_id,
+            "distance_m": distance_m,
+        },
+        timeout=60,
+    )
+
+
+def rc_set_fixture_state(world_id: str, fixture_id: str, open_fraction: float = 0.75) -> Dict[str, Any]:
+    return _post_world(
+        "set_fixture_state",
+        {"world_id": world_id, "fixture_id": fixture_id, "open_fraction": open_fraction},
+        timeout=60,
+    )
+
+
+def rc_snapshot(world_id: str, label: str) -> Dict[str, Any]:
+    return _post_world("snapshot", {"world_id": world_id, "label": label}, timeout=30)
+
+
+def rc_restore(world_id: str, label: str) -> Dict[str, Any]:
+    return _post_world("restore", {"world_id": world_id, "label": label}, timeout=30)
+
+
+def rc_diff_world(world_id: str, label_a: str, label_b: Optional[str] = None) -> Dict[str, Any]:
+    return _post_world("diff_world", {"world_id": world_id, "label_a": label_a, "label_b": label_b}, timeout=30)
+
+
+def rc_observe(world_id: str, tag: str = "obs") -> Dict[str, Any]:
+    return _post_world("observe", {"world_id": world_id, "tag": tag}, timeout=60)
+
+
+def rc_verify_6layer(
+    world_id: str,
+    required_objects: Optional[List[str]] = None,
+    required_fixtures: Optional[List[str]] = None,
+    run_execution_check: bool = False,
+) -> Dict[str, Any]:
+    return _post_world(
+        "verify_6layer",
+        {
+            "world_id": world_id,
+            "required_objects": required_objects or [],
+            "required_fixtures": required_fixtures or [],
+            "run_execution_check": run_execution_check,
+        },
+        timeout=240,
+    )
+
+
+def rc_collect_from_world(world_id: str, out_dir: str, restore_after: bool = True) -> Dict[str, Any]:
+    return _post_world(
+        "collect_from_world",
+        {"world_id": world_id, "out_dir": out_dir, "restore_after": restore_after},
+        timeout=300,
+    )
+
+
+def rc_close_world(world_id: str) -> Dict[str, Any]:
+    return _post_world("close_world", {"world_id": world_id}, timeout=30)
