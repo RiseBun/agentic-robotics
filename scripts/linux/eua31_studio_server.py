@@ -39,6 +39,10 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_set_fixture_state,
     rc_snapshot,
     rc_verify_6layer,
+    rc_insert_object,
+    rc_replace_object,
+    rc_remove_object,
+    rc_change_style,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -187,6 +191,63 @@ STUDIO_TOOLS = [
                     "required_fixtures": {"type": "array", "items": {"type": "string"}},
                     "run_execution_check": {"type": "boolean", "default": False},
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_insert_object",
+            "description": "Dynamically insert a BRAND-NEW 3D object (any of 198 Objaverse/Lightwheel categories: mug, apple, banana, bowl, plate, bottle, kettle, teapot, bread, can, milk, cup, etc.) into the active live kitchen while keeping all existing objects and fixture states intact.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {"type": "string", "description": "Category name e.g. 'mug', 'apple', 'bowl', 'kettle', 'bottled_water', 'banana'"},
+                    "object_id": {"type": "string", "description": "Optional unique ID e.g. 'red_mug_01'"},
+                    "relation": {"type": "string", "enum": ["left_of", "right_of", "front_of", "behind"], "default": "left_of"},
+                    "anchor_id": {"type": "string", "default": "obj"},
+                    "distance_m": {"type": "number", "default": 0.14},
+                },
+                "required": ["category"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_replace_object",
+            "description": "Replace an existing object in the active live kitchen with a different 3D category (e.g., replace 'obj' with 'apple' or 'mug') at its exact current position.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "object_id": {"type": "string"},
+                    "new_category": {"type": "string"},
+                },
+                "required": ["object_id", "new_category"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_remove_object",
+            "description": "Remove an object from the active live kitchen while keeping all other objects intact.",
+            "parameters": {
+                "type": "object",
+                "properties": {"object_id": {"type": "string"}},
+                "required": ["object_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_change_style",
+            "description": "Change the active kitchen's interior design style (style_id 1..61) while preserving ALL existing object positions and fixture door/drawer states.",
+            "parameters": {
+                "type": "object",
+                "properties": {"style_id": {"type": "integer", "description": "New style ID 1..61"}},
+                "required": ["style_id"],
             },
         },
     },
@@ -419,6 +480,53 @@ class StudioState:
                 run_execution_check=bool(args.get("run_execution_check", False)),
             )
             self._refresh_world_meta(wid, verification=res)
+            return res
+
+        if name == "rc_insert_object":
+            res = rc_insert_object(
+                wid,
+                category=str(args["category"]),
+                object_id=args.get("object_id"),
+                relation=str(args.get("relation", "left_of")),
+                anchor_id=str(args.get("anchor_id", "obj")),
+                distance_m=float(args.get("distance_m", 0.14)),
+            )
+            if res.get("ok"):
+                obs = rc_observe(wid, tag="insert")
+                self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+                res["panel_path"] = obs.get("panel_path")
+                if obs.get("_image_b64"):
+                    res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_replace_object":
+            res = rc_replace_object(wid, object_id=str(args["object_id"]), new_category=str(args["new_category"]))
+            if res.get("ok"):
+                obs = rc_observe(wid, tag="replace")
+                self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+                res["panel_path"] = obs.get("panel_path")
+                if obs.get("_image_b64"):
+                    res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_remove_object":
+            res = rc_remove_object(wid, object_id=str(args["object_id"]))
+            if res.get("ok"):
+                obs = rc_observe(wid, tag="remove")
+                self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+                res["panel_path"] = obs.get("panel_path")
+                if obs.get("_image_b64"):
+                    res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_change_style":
+            res = rc_change_style(wid, style_id=int(args["style_id"]))
+            if res.get("ok"):
+                obs = rc_observe(wid, tag="style")
+                self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+                res["panel_path"] = obs.get("panel_path")
+                if obs.get("_image_b64"):
+                    res["_image_b64"] = obs["_image_b64"]
             return res
 
         if name == "rc_collect_data":
@@ -665,6 +773,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="presets">
         <button onclick="usePreset('帮我连续生成 2 个不同风格的厨房水槽抓放场景，并逐个完成 G1-G5 验收')">逐个生成 2 套厨房</button>
         <button onclick="usePreset('在当前厨房把目标物体往左移 6 厘米，并把一个吊柜门打开到 75%，然后重新验收')">左移物体+开柜门</button>
+        <button onclick="usePreset('在当前厨房目标物体左侧 14 厘米处动态插入一个马克杯 (mug)，并把装修风格换成 style_id=8，保持原有物体位置不变')">插入马克杯+换风格</button>
+        <button onclick="usePreset('把当前厨房的 obj 替换成一个苹果 (apple) 并重新验收')">替换成苹果</button>
         <button onclick="usePreset('回滚到 init 快照并检查差异')">回滚到初始</button>
         <button onclick="usePreset('就在当前这个修改后的厨房上直接采集一条 LeRobot v2.1 轨迹')">同场景采数</button>
       </div>
@@ -880,6 +990,10 @@ def make_handler(st: StudioState):
                 "/api/quick/snapshot": "rc_snapshot",
                 "/api/quick/restore": "rc_restore",
                 "/api/quick/verify": "rc_verify_6layer",
+                "/api/quick/insert": "rc_insert_object",
+                "/api/quick/replace": "rc_replace_object",
+                "/api/quick/remove": "rc_remove_object",
+                "/api/quick/style": "rc_change_style",
                 "/api/quick/collect": "rc_collect_data",
             }
             if self.path in quick_map:

@@ -235,3 +235,43 @@ def rc_collect_from_world(world_id: str, out_dir: str, restore_after: bool = Tru
 
 def rc_close_world(world_id: str) -> Dict[str, Any]:
     return _post_world("close_world", {"world_id": world_id}, timeout=30)
+
+
+def rc_insert_object(
+    world_id: str,
+    category: str,
+    object_id: Optional[str] = None,
+    relation: str = "left_of",
+    anchor_id: str = "obj",
+    distance_m: float = 0.14,
+    dx: float = 0.0,
+    dy: float = 0.0,
+    dz: float = 0.02,
+) -> Dict[str, Any]:
+    return _post_world(
+        "insert_object",
+        {
+            "world_id": world_id,
+            "category": category,
+            "object_id": object_id,
+            "relation": relation,
+            "anchor_id": anchor_id,
+            "distance_m": distance_m,
+            "dx": dx,
+            "dy": dy,
+            "dz": dz,
+        },
+        timeout=120,
+    )
+
+
+def rc_replace_object(world_id: str, object_id: str, new_category: str) -> Dict[str, Any]:
+    return _post_world("replace_object", {"world_id": world_id, "object_id": object_id, "new_category": new_category}, timeout=120)
+
+
+def rc_remove_object(world_id: str, object_id: str) -> Dict[str, Any]:
+    return _post_world("remove_object", {"world_id": world_id, "object_id": object_id}, timeout=120)
+
+
+def rc_change_style(world_id: str, style_id: int) -> Dict[str, Any]:
+    return _post_world("change_style", {"world_id": world_id, "style_id": int(style_id)}, timeout=120)

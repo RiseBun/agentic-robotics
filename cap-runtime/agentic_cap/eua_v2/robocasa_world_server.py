@@ -46,6 +46,7 @@ from robocasa_data_collector import (
     _move_base_to_xy,
     _move_eef_to,
     export_lerobot_v21,
+    run_pick_place_episode,
 )
 
 
@@ -372,6 +373,183 @@ class LiveWorld:
             "after_fraction": after,
         }
 
+    def _capture_live_state(self) -> Dict[str, Any]:
+        obj_qpos = {}
+        for oname, obj in self.env.objects.items():
+            if getattr(obj, "joints", None):
+                obj_qpos[oname] = np.array(self.env.sim.data.get_joint_qpos(obj.joints[0]), dtype=np.float64).copy()
+        m = self.env.sim.model
+        d = self.env.sim.data
+        fx_qpos = {}
+        for j in range(m.njnt):
+            jname = m.joint_id2name(j) or ""
+            if m.jnt_type[j] in (2, 3) and not jname.startswith("robot0_"):
+                qadr = m.jnt_qposadr[j]
+                fx_qpos[jname] = float(d.qpos[qadr])
+        robot_qpos = {}
+        for j in range(m.njnt):
+            jname = m.joint_id2name(j) or ""
+            if jname.startswith("robot0_") or jname.startswith("mobilebase0_"):
+                qadr = m.jnt_qposadr[j]
+                robot_qpos[jname] = float(d.qpos[qadr])
+        return {"obj_qpos": obj_qpos, "fx_qpos": fx_qpos, "robot_qpos": robot_qpos}
+
+    def _migrate_live_state(self, saved: Dict[str, Any], skip_objects: Optional[set] = None) -> None:
+        skip = skip_objects or set()
+        for oname, q in saved["obj_qpos"].items():
+            if oname in skip:
+                continue
+            obj = self.env.objects.get(oname)
+            if obj is not None and getattr(obj, "joints", None):
+                self.env.sim.data.set_joint_qpos(obj.joints[0], q)
+                self.env.sim.data.set_joint_qvel(obj.joints[0], np.zeros(6, dtype=np.float64))
+        m = self.env.sim.model
+        d = self.env.sim.data
+        for j in range(m.njnt):
+            jname = m.joint_id2name(j) or ""
+            if jname in saved["fx_qpos"]:
+                d.qpos[m.jnt_qposadr[j]] = saved["fx_qpos"][jname]
+            elif jname in saved["robot_qpos"]:
+                d.qpos[m.jnt_qposadr[j]] = saved["robot_qpos"][jname]
+        self.env.sim.forward()
+
+    def insert_object(
+        self,
+        category: str,
+        object_id: Optional[str] = None,
+        relation: str = "left_of",
+        anchor_id: str = "obj",
+        distance_m: float = 0.14,
+        dx: float = 0.0,
+        dy: float = 0.0,
+        dz: float = 0.02,
+    ) -> Dict[str, Any]:
+        oid = object_id or f"{category}_{len(self.env.objects) + 1:02d}"
+        if oid in self.env.objects:
+            oid = f"{oid}_{self.revision + 1}"
+        saved = self._capture_live_state()
+        anchor_pos = self._get_object_pos(anchor_id)
+        if anchor_pos is None and anchor_id in self.env.fixtures:
+            anchor_pos = list(self.env.fixtures[anchor_id].pos)
+        if anchor_pos is None:
+            first_obj = next(iter(self.env.objects.keys()), None)
+            anchor_pos = self._get_object_pos(first_obj) if first_obj else [0.0, 0.0, 0.95]
+        R = _base_R(self.obs)
+
+        ep_meta = copy.deepcopy(self.env.get_ep_meta())
+        cfgs = ep_meta.get("object_cfgs") or []
+        if not cfgs:
+            return {"ok": False, "error": "No base object_cfgs in ep_meta to clone placement"}
+        ref_cfg = copy.deepcopy(cfgs[0])
+        new_cfg = {
+            "name": oid,
+            "type": "object",
+            "obj_groups": category,
+            "placement": copy.deepcopy(ref_cfg.get("placement", {})),
+        }
+        new_cfg["placement"].pop("try_to_place_in", None)
+        ep_meta["object_cfgs"].append(new_cfg)
+        self.env.set_ep_meta(ep_meta)
+        self.obs = self.env.reset()
+        self._migrate_live_state(saved)
+
+        if oid in self.env.objects and getattr(self.env.objects[oid], "joints", None):
+            jname = self.env.objects[oid].joints[0]
+            qpos = np.array(self.env.sim.data.get_joint_qpos(jname), dtype=np.float64).copy()
+            if abs(dx) > 1e-4 or abs(dy) > 1e-4:
+                target = np.array([anchor_pos[0] + dx, anchor_pos[1] + dy, anchor_pos[2] + dz], dtype=np.float64)
+            else:
+                dir_b = {
+                    "left_of": np.array([0.0, 1.0, 0.0]),
+                    "right_of": np.array([0.0, -1.0, 0.0]),
+                    "behind": np.array([1.0, 0.0, 0.0]),
+                    "front_of": np.array([-1.0, 0.0, 0.0]),
+                    "in_front_of": np.array([-1.0, 0.0, 0.0]),
+                }.get(relation, np.array([0.0, 1.0, 0.0]))
+                off_w = R @ (dir_b * float(distance_m))
+                target = np.array([anchor_pos[0] + off_w[0], anchor_pos[1] + off_w[1], anchor_pos[2] + dz], dtype=np.float64)
+            qpos[:3] = target
+            self.env.sim.data.set_joint_qpos(jname, qpos)
+            self.env.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
+            self.env.sim.forward()
+        self._settle(10)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "insert_object", "object_id": oid, "category": category})
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "object_id": oid,
+            "category": category,
+            "position": self._get_object_pos(oid),
+            "objects": list(self.env.objects.keys()),
+        }
+
+    def replace_object(self, object_id: str, new_category: str) -> Dict[str, Any]:
+        if object_id not in self.env.objects:
+            return {"ok": False, "error": f"Object '{object_id}' not found. Available: {list(self.env.objects.keys())}"}
+        saved = self._capture_live_state()
+        old_pos = self._get_object_pos(object_id)
+        ep_meta = copy.deepcopy(self.env.get_ep_meta())
+        found = False
+        for cfg in ep_meta.get("object_cfgs", []):
+            if cfg.get("name") == object_id:
+                cfg["obj_groups"] = new_category
+                cfg.pop("info", None)
+                found = True
+                break
+        if not found:
+            return {"ok": False, "error": f"Object '{object_id}' not in object_cfgs"}
+        self.env.set_ep_meta(ep_meta)
+        self.obs = self.env.reset()
+        self._migrate_live_state(saved, skip_objects={object_id})
+        if object_id in self.env.objects and old_pos is not None:
+            jname = self.env.objects[object_id].joints[0]
+            qpos = np.array(self.env.sim.data.get_joint_qpos(jname), dtype=np.float64).copy()
+            qpos[:3] = np.array([old_pos[0], old_pos[1], old_pos[2] + 0.02], dtype=np.float64)
+            self.env.sim.data.set_joint_qpos(jname, qpos)
+            self.env.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
+            self.env.sim.forward()
+        self._settle(10)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "replace_object", "object_id": object_id, "new_category": new_category})
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "object_id": object_id,
+            "new_category": new_category,
+            "position": self._get_object_pos(object_id),
+        }
+
+    def remove_object(self, object_id: str) -> Dict[str, Any]:
+        if object_id not in self.env.objects:
+            return {"ok": False, "error": f"Object '{object_id}' not found."}
+        saved = self._capture_live_state()
+        ep_meta = copy.deepcopy(self.env.get_ep_meta())
+        ep_meta["object_cfgs"] = [c for c in ep_meta.get("object_cfgs", []) if c.get("name") != object_id]
+        self.env.set_ep_meta(ep_meta)
+        self.obs = self.env.reset()
+        self._migrate_live_state(saved, skip_objects={object_id})
+        self._settle(6)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "remove_object", "object_id": object_id})
+        return {"ok": True, "world_id": self.world_id, "revision": self.revision, "removed": object_id, "objects": list(self.env.objects.keys())}
+
+    def change_style(self, style_id: int) -> Dict[str, Any]:
+        saved = self._capture_live_state()
+        old_style = int(getattr(self.env, "style_id", self.style_id))
+        ep_meta = copy.deepcopy(self.env.get_ep_meta())
+        ep_meta["style_id"] = int(style_id)
+        self.env.set_ep_meta(ep_meta)
+        self.obs = self.env.reset()
+        self.style_id = int(getattr(self.env, "style_id", style_id))
+        self._migrate_live_state(saved)
+        self._settle(6)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "change_style", "from_style": old_style, "to_style": self.style_id})
+        return {"ok": True, "world_id": self.world_id, "revision": self.revision, "from_style": old_style, "to_style": self.style_id}
+
     def observe(self, tag: str = "obs", include_b64: bool = True) -> Dict[str, Any]:
         self._settle(1)
         pil_imgs = []
@@ -508,37 +686,9 @@ class LiveWorld:
         return report
 
     def _execute_current_world_episode(self, record: bool = True) -> Tuple[bool, Optional[EpisodeRecorder], Dict[str, Any]]:
-        rec = EpisodeRecorder(self.env)
-        obs = self.obs
-        obj_p = np.array(obs["obj_pos"], dtype=float).copy()
-        dest_p, drop_dz = _get_destination_pos(self.env, self.task)
-
-        obs = _move_base_to_xy(rec, obs, obj_p[:2], grip=-1.0, standoff=0.46)
-        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.14]), grip=-1.0)
-        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, -0.010]), grip=-1.0)
-        obs = _hold_grip(rec, obs, grip=1.0, steps=22)
-        obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.24]), grip=1.0)
-        lifted_m = float(obs["obj_pos"][2] - obj_p[2])
-
-        obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.46)
-        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.22]), grip=1.0)
-        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], dest_p[2] + drop_dz]), grip=1.0)
-        obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
-        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.24]), grip=-1.0, max_steps=35)
-        self.obs = obs
-
-        ok = bool(self.env._check_success())
-        meta = {
-            "world_id": self.world_id,
-            "revision": self.revision,
-            "task": self.task,
-            "lang": self.env.get_ep_meta().get("lang", self.task),
-            "layout_id": int(getattr(self.env, "layout_id", self.layout_id)),
-            "style_id": int(getattr(self.env, "style_id", self.style_id)),
-            "lifted_m": round(lifted_m, 4),
-            "steps": len(rec.actions),
-            "success": ok,
-        }
+        ok, rec, meta = run_pick_place_episode(self.env, self.task, obs=self.obs)
+        meta["world_id"] = self.world_id
+        meta["revision"] = self.revision
         return ok, (rec if record else None), meta
 
     def collect_from_world(self, out_dir: str, restore_after: bool = True) -> Dict[str, Any]:
@@ -622,6 +772,23 @@ class WorldManager:
                     open_fraction=float(payload.get("open_fraction", 0.75)),
                     settle_steps=int(payload.get("settle_steps", 8)),
                 )
+            if action == "insert_object":
+                return w.insert_object(
+                    category=str(payload["category"]),
+                    object_id=payload.get("object_id"),
+                    relation=str(payload.get("relation", "left_of")),
+                    anchor_id=str(payload.get("anchor_id", "obj")),
+                    distance_m=float(payload.get("distance_m", 0.14)),
+                    dx=float(payload.get("dx", 0.0)),
+                    dy=float(payload.get("dy", 0.0)),
+                    dz=float(payload.get("dz", 0.02)),
+                )
+            if action == "replace_object":
+                return w.replace_object(object_id=str(payload["object_id"]), new_category=str(payload["new_category"]))
+            if action == "remove_object":
+                return w.remove_object(object_id=str(payload["object_id"]))
+            if action == "change_style":
+                return w.change_style(style_id=int(payload["style_id"]))
             if action == "observe":
                 return w.observe(tag=str(payload.get("tag", "obs")), include_b64=bool(payload.get("include_b64", True)))
             if action == "verify_6layer":

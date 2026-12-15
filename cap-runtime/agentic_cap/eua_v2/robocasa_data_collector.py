@@ -127,41 +127,95 @@ def _hold_grip(rec: EpisodeRecorder, obs: Dict[str, Any], grip: float, steps: in
     return obs
 
 
-def _get_destination_pos(env: Any, task: str) -> Tuple[np.ndarray, float]:
+def _get_destination_pos(env: Any, obs: Dict[str, Any], task: str) -> Tuple[np.ndarray, float]:
+    if "Stove" in task and "container" in env.objects:
+        bid = env.sim.model.body_name2id(env.objects["container"].root_body)
+        return np.array(env.sim.data.body_xpos[bid], dtype=float), 0.08
+    if "Microwave" in task and "container_pos" in obs:
+        return np.array(obs["container_pos"], dtype=float), 0.08
     if "Sink" in task and hasattr(env, "sink"):
         return np.array(env.sink.pos, dtype=float), 0.10
+    if "Cabinet" in task and hasattr(env, "cab"):
+        cp = np.array(env.cab.pos, dtype=float)
+        cs = np.array(env.cab.size, dtype=float)
+        # Bottom interior shelf of upper cabinet
+        return np.array([cp[0], cp[1], cp[2] - cs[2] * 0.5 + 0.08], dtype=float), 0.09
     if "Stove" in task and hasattr(env, "stove"):
-        p = np.array(env.stove.pos, dtype=float)
-        if hasattr(env, "knob") and hasattr(env.stove, "get_burner_site"):
-            pass
-        return p, 0.12
+        return np.array(env.stove.pos, dtype=float), 0.35
     if "Counter" in task and hasattr(env, "counter"):
         return np.array(env.counter.pos, dtype=float), 0.10
-    # Fallback: target fixture
     for attr in ("sink", "stove", "cab", "microwave", "counter"):
         if hasattr(env, attr):
             return np.array(getattr(env, attr).pos, dtype=float), 0.10
     raise RuntimeError(f"Could not determine destination fixture for task {task}")
 
 
-def run_pick_place_episode(env: Any, task: str) -> Tuple[bool, EpisodeRecorder, Dict[str, Any]]:
-    obs = env.reset()
+def run_close_drawer_episode(env: Any, task: str, obs: Optional[Dict[str, Any]] = None) -> Tuple[bool, EpisodeRecorder, Dict[str, Any]]:
+    if obs is None:
+        obs = env.reset()
     rec = EpisodeRecorder(env)
-    obj_p = obs["obj_pos"].copy()
-    dest_p, drop_dz = _get_destination_pos(env, task)
+    drw = env.drawer
+    drw_p = np.array(drw.pos, dtype=float)
+    R = _base_R(obs)
+    # Stage 1: Stand 0.74m in front of drawer center, position closed gripper in front of extended drawer face
+    obs = _move_base_to_xy(rec, obs, drw_p[:2], grip=1.0, standoff=0.74, max_steps=110)
+    R = _base_R(obs)
+    front_start = drw_p + R @ np.array([-0.56, 0.0, 0.0])
+    front_mid = drw_p + R @ np.array([-0.30, 0.0, 0.0])
+    obs = _move_eef_to(rec, obs, front_start + np.array([0.0, 0.0, 0.16]), grip=1.0, max_steps=60, tol=0.02)
+    obs = _move_eef_to(rec, obs, front_start, grip=1.0, max_steps=60, tol=0.015)
+    obs = _move_eef_to(rec, obs, front_mid, grip=1.0, max_steps=70, tol=0.015)
+    # Stage 2: Advance mobile base closer (0.52m) and push drawer completely flush!
+    obs = _move_base_to_xy(rec, obs, drw_p[:2], grip=1.0, standoff=0.52, max_steps=60)
+    R = _base_R(obs)
+    front_closed = drw_p + R @ np.array([-0.14, 0.0, 0.0])
+    obs = _move_eef_to(rec, obs, front_closed, grip=1.0, max_steps=70, tol=0.015)
+    obs = _hold_grip(rec, obs, grip=1.0, steps=12)
+    ok = bool(env._check_success())
+    meta = {
+        "task": task,
+        "lang": env.get_ep_meta().get("lang", task),
+        "layout_id": int(getattr(env, "layout_id", -1)),
+        "style_id": int(getattr(env, "style_id", -1)),
+        "lifted_m": 0.0,
+        "steps": len(rec.actions),
+        "success": ok,
+    }
+    return ok, rec, meta
+
+
+def run_pick_place_episode(env: Any, task: str, obs: Optional[Dict[str, Any]] = None) -> Tuple[bool, EpisodeRecorder, Dict[str, Any]]:
+    if "CloseDrawer" in task:
+        return run_close_drawer_episode(env, task, obs=obs)
+    if obs is None:
+        obs = env.reset()
+    rec = EpisodeRecorder(env)
+    obj_p = np.array(obs["obj_pos"], dtype=float).copy()
+    dest_p, drop_dz = _get_destination_pos(env, obs, task)
 
     obs = _move_base_to_xy(rec, obs, obj_p[:2], grip=-1.0, standoff=0.46)
     obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.14]), grip=-1.0)
     obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, -0.010]), grip=-1.0)
     obs = _hold_grip(rec, obs, grip=1.0, steps=22)
-    obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.24]), grip=1.0)
+    lift_z = max(obj_p[2] + 0.24, dest_p[2] + drop_dz + 0.08)
+    obs = _move_eef_to(rec, obs, np.array([obj_p[0], obj_p[1], lift_z]), grip=1.0, max_steps=90)
     lifted_m = float(obs["obj_pos"][2] - obj_p[2])
 
-    obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.46)
-    obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.22]), grip=1.0)
-    obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], dest_p[2] + drop_dz]), grip=1.0)
-    obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
-    obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], obj_p[2] + 0.24]), grip=-1.0, max_steps=35)
+    # For upper cabinets / microwaves, approach from slightly in front before inserting horizontally
+    if "Cabinet" in task or "Microwave" in task:
+        obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.52)
+        R = _base_R(obs)
+        entry_p = dest_p + R @ np.array([-0.24, 0.0, drop_dz + 0.04])
+        obs = _move_eef_to(rec, obs, entry_p, grip=1.0, max_steps=90, tol=0.018)
+        obs = _move_eef_to(rec, obs, dest_p + np.array([0.0, 0.0, drop_dz]), grip=1.0, max_steps=90, tol=0.018)
+        obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
+        obs = _move_eef_to(rec, obs, entry_p, grip=-1.0, max_steps=45, tol=0.02)
+    else:
+        obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.46)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], lift_z]), grip=1.0, max_steps=85)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], dest_p[2] + drop_dz]), grip=1.0, max_steps=85)
+        obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
+        obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], lift_z]), grip=-1.0, max_steps=35)
 
     ok = bool(env._check_success())
     meta = {
