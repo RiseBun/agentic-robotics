@@ -14,7 +14,10 @@ import random
 from pathlib import Path
 from typing import Any
 
-import robosuite
+try:
+    import robosuite
+except ImportError:
+    robosuite = None
 
 ROBOSUITE_TEXTURES = Path(robosuite.__file__).resolve().parent / "models/assets/textures"
 

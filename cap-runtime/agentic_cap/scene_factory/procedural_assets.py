@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import robosuite
+try:
+    import robosuite
+except ImportError:
+    robosuite = None
 
 from .asset_spec import AssetSpec, MATERIAL_DENSITY_KG_M3, MATERIAL_FRICTION
 
