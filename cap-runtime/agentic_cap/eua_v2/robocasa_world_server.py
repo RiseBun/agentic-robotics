@@ -555,6 +555,138 @@ class LiveWorld:
         self.edit_history.append({"rev": self.revision, "op": "change_style", "from_style": old_style, "to_style": self.style_id})
         return {"ok": True, "world_id": self.world_id, "revision": self.revision, "from_style": old_style, "to_style": self.style_id}
 
+    def insert_custom_mjcf(
+        self,
+        mjcf_path: str,
+        object_id: str = "blender_custom_01",
+        relation: str = "left_of",
+        anchor_id: str = "obj",
+        distance_m: float = 0.16,
+    ) -> Dict[str, Any]:
+        """Inject a custom MJCF 3D asset (e.g. from Matpool RTX 3090 Blender 5.0.1) directly into the live RoboCasa room!"""
+        from robosuite.models.objects import MujocoXMLObject
+
+        mp = Path(mjcf_path)
+        if not mp.exists():
+            return {"ok": False, "error": f"MJCF file not found: {mjcf_path}"}
+
+        # Capture current anchor & camera state before injecting
+        anchor_pos = self._get_object_pos(anchor_id)
+        if anchor_pos is None:
+            first_obj = next(iter(self.env.objects.keys()), None)
+            anchor_pos = self._get_object_pos(first_obj) if first_obj else None
+        if anchor_pos is None:
+            # Fallback: center of first non-sink counter
+            from rule_engine import _get_counter_boxes
+            boxes = _get_counter_boxes(self.env)
+            if boxes:
+                b = boxes[0]
+                anchor_pos = [b["cx"], b["cy"], b["top_z"] + 0.05]
+            else:
+                anchor_pos = [0.5, -0.35, 0.96]
+
+        R = _base_R(self.obs)
+        dir_b = {
+            "left_of": np.array([0.0, 1.0, 0.0]),
+            "right_of": np.array([0.0, -1.0, 0.0]),
+            "behind": np.array([1.0, 0.0, 0.0]),
+            "front_of": np.array([-1.0, 0.0, 0.0]),
+        }.get(relation, np.array([0.0, 1.0, 0.0]))
+        off_w = R @ (dir_b * float(distance_m))
+        target_xyz = np.array([anchor_pos[0] + off_w[0], anchor_pos[1] + off_w[1], anchor_pos[2] + 0.03], dtype=np.float64)
+
+        saved = self._capture_live_state()
+        custom_obj = MujocoXMLObject(fname=str(mp), name=object_id, joints=[dict(type="free", damping="0.0005")])
+        self.env.objects[object_id] = custom_obj
+        self.env.model.merge_objects([custom_obj])
+        xml = self.env.model.get_xml()
+        self.env.reset_from_xml_string(xml)
+        self._migrate_live_state(saved)
+
+        if getattr(custom_obj, "joints", None):
+            jname = custom_obj.joints[0]
+            q = np.array(self.env.sim.data.get_joint_qpos(jname), dtype=np.float64).copy()
+            q[:3] = target_xyz
+            self.env.sim.data.set_joint_qpos(jname, q)
+            self.env.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
+            self.env.sim.forward()
+
+        rep = repair_objects_to_valid_surfaces(self.env, edge_margin_m=0.05, min_clearance_m=0.055, only_invalid=True)
+        self._settle(10)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "insert_custom_mjcf", "object_id": object_id, "mjcf_path": str(mp)})
+        return {
+            "ok": True,
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "object_id": object_id,
+            "mjcf_path": str(mp),
+            "position": self._get_object_pos(object_id),
+            "tier1_repair": rep,
+        }
+
+    def generate_variants(
+        self,
+        out_dir: str,
+        axes: Optional[List[str]] = None,
+        target_object: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Generate controllable single-factor counterfactual variants (V1..V5) from the current frozen world!"""
+        base_snap = "__variants_base__"
+        self.snapshot(base_snap)
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        axes = axes or ["position_shift", "door_angle", "style_swap", "occlusion"]
+        oids = list(self.env.objects.keys())
+        tgt = target_object or (oids[0] if oids else None)
+        variants_out: List[Dict[str, Any]] = []
+
+        try:
+            for idx, axis in enumerate(axes):
+                self.restore(base_snap)
+                v_id = f"V{idx + 1}_{axis}"
+                change_info: Dict[str, Any] = {"axis": axis}
+                if axis == "position_shift" and tgt:
+                    change_info["edit"] = self.move_object(tgt, dx=-0.07, dy=0.04)
+                elif axis == "door_angle":
+                    art = [f["id"] for f in self.world_graph()["fixtures"] if f["articulated"]]
+                    if art:
+                        change_info["edit"] = self.set_fixture_state(art[0], open_fraction=0.70)
+                elif axis == "style_swap":
+                    new_s = 8 if self.style_id != 8 else 4
+                    change_info["edit"] = self.change_style(new_s)
+                elif axis == "occlusion" and len(oids) >= 2:
+                    occ = oids[-1] if oids[-1] != tgt else oids[0]
+                    r_spec = {"perception_task_rules": [{"type": "occlusion", "target": tgt, "occluder": occ, "ratio_range": [0.25, 0.85]}]}
+                    change_info["edit"] = self.apply_rules(r_spec, auto_solve=True)
+                elif axis == "object_category" and tgt:
+                    change_info["edit"] = self.replace_object(tgt, "mug")
+
+                diff = self.diff_world(base_snap)
+                ver = self.verify_6layer(required_objects=[tgt] if tgt else [])
+                obs_r = self.observe(tag=v_id, include_b64=False)
+                v_rec = {
+                    "variant_id": v_id,
+                    "axis": axis,
+                    "diff": {"moved_objects": diff.get("moved_objects", []), "changed_fixtures": diff.get("changed_fixtures", [])},
+                    "verified": ver["ok"],
+                    "verification": {k: ver[k] for k in ["semantic_valid", "spatial_valid", "physics_valid", "functional_valid", "reachable"]},
+                    "panel_path": obs_r.get("panel_path", ""),
+                }
+                variants_out.append(v_rec)
+            (out_p / "variants_manifest.json").write_text(json.dumps(variants_out, ensure_ascii=False, indent=2), encoding="utf-8")
+            return {
+                "ok": True,
+                "world_id": self.world_id,
+                "total_variants": len(variants_out),
+                "verified_variants": sum(1 for v in variants_out if v["verified"]),
+                "manifest_path": str(out_p / "variants_manifest.json"),
+                "variants": variants_out,
+            }
+        finally:
+            self.restore(base_snap)
+            self.snapshots.pop(base_snap, None)
+
     def apply_rules(self, rule_spec: Dict[str, Any], auto_solve: bool = True) -> Dict[str, Any]:
         solve_res = None
         if auto_solve:
@@ -818,6 +950,20 @@ class WorldManager:
                 return w.remove_object(object_id=str(payload["object_id"]))
             if action == "change_style":
                 return w.change_style(style_id=int(payload["style_id"]))
+            if action == "insert_custom_mjcf":
+                return w.insert_custom_mjcf(
+                    mjcf_path=str(payload["mjcf_path"]),
+                    object_id=str(payload.get("object_id", "blender_custom_01")),
+                    relation=str(payload.get("relation", "left_of")),
+                    anchor_id=str(payload.get("anchor_id", "obj")),
+                    distance_m=float(payload.get("distance_m", 0.16)),
+                )
+            if action == "generate_variants":
+                return w.generate_variants(
+                    out_dir=str(payload["out_dir"]),
+                    axes=payload.get("axes"),
+                    target_object=payload.get("target_object"),
+                )
             if action == "apply_rules":
                 return w.apply_rules(rule_spec=payload.get("rule_spec") or {}, auto_solve=bool(payload.get("auto_solve", True)))
             if action == "repair_world":

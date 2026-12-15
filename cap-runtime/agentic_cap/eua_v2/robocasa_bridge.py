@@ -317,3 +317,31 @@ def rc_apply_rules(world_id: str, rule_spec: Dict[str, Any], auto_solve: bool = 
 
 def rc_repair_world(world_id: str, edge_margin_m: float = 0.06, min_clearance_m: float = 0.055) -> Dict[str, Any]:
     return _post_world("repair_world", {"world_id": world_id, "edge_margin_m": edge_margin_m, "min_clearance_m": min_clearance_m}, timeout=60)
+
+
+def rc_insert_custom_mjcf(
+    world_id: str,
+    mjcf_path: str,
+    object_id: str = "blender_custom_01",
+    relation: str = "left_of",
+    anchor_id: str = "obj",
+    distance_m: float = 0.16,
+) -> Dict[str, Any]:
+    return _post_world(
+        "insert_custom_mjcf",
+        {"world_id": world_id, "mjcf_path": mjcf_path, "object_id": object_id, "relation": relation, "anchor_id": anchor_id, "distance_m": distance_m},
+        timeout=120,
+    )
+
+
+def rc_generate_variants(
+    world_id: str,
+    out_dir: str,
+    axes: Optional[List[str]] = None,
+    target_object: Optional[str] = None,
+) -> Dict[str, Any]:
+    return _post_world(
+        "generate_variants",
+        {"world_id": world_id, "out_dir": out_dir, "axes": axes, "target_object": target_object},
+        timeout=240,
+    )

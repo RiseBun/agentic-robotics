@@ -100,7 +100,12 @@ class CompositionalRoomSpec:
                 "z_rot": st["yaw"],
                 "pos": [st["x"], st["y"], None],
             })
-        shell: Dict[str, Any] = {"walls": walls, "floor": floors}
+        wall_acc = [
+            {"name": "outlet_main_1", "type": "wall_accessory", "attach_to": "wall_main", "pos": [round(W * 0.28, 3), None, 1.12]},
+            {"name": "outlet_main_2", "type": "wall_accessory", "attach_to": "wall_main", "pos": [round(W * 0.72, 3), None, 1.12]},
+            {"name": "light_switch_left", "type": "wall_accessory", "config_name": "light_switch", "attach_to": "wall_left", "pos": [None, round(-D * 0.25, 3), 1.42]},
+        ]
+        shell: Dict[str, Any] = {"walls": walls, "floor": floors, "wall_accessories": wall_acc}
         if floor_acc:
             shell["floor_accessories"] = floor_acc
         return shell
@@ -278,6 +283,15 @@ class CompositionalRoomSpec:
         if accessories:
             grp["accessories"] = accessories
         return grp
+
+    def add_lived_in_decor(self, wall: str = "north", items: Optional[List[str]] = None) -> None:
+        """Populate natural lived-in countertop decor (paper_towel, knife_block, dish_rack, plant, etc.)."""
+        if wall not in self.zones:
+            return
+        decor_types = items or ["paper_towel", "knife_block", "utensil_holder"]
+        apps = self.zones[wall].setdefault("appliances", [])
+        for idx, dt in enumerate(decor_types):
+            apps.append({"type": dt, "pos_x": -0.6 + 0.6 * (idx % 3), "pos_y": 0.65})
 
     def compile_layout_dict(self) -> Dict[str, Any]:
         layout: Dict[str, Any] = {"room": self._build_room_shell()}
