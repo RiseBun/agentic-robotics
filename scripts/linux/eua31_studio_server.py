@@ -52,6 +52,8 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_check_task,
     rc_search_assets,
     rc_add_furniture,
+    rc_render_free_cam,
+    rc_export_xml,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -1122,6 +1124,57 @@ async function pollState() {
 setInterval(pollState, 1200);
 pollState();
 </script>
+
+<div id="freecamBar" style="position:fixed;right:18px;bottom:18px;z-index:99;background:#161b26ee;border:1px solid #303a4d;border-radius:12px;padding:12px 14px;color:#e6edf3;font-family:system-ui;width:300px;box-shadow:0 8px 24px #0008;">
+  <div style="font-weight:600;font-size:13px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;">
+    <span>🎥 3D 自由视角控制</span>
+    <button onclick="openNativeMujoco()" style="background:#238636;color:#fff;border:none;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer;">Thor 原生漫游</button>
+  </div>
+  <div style="font-size:11px;display:grid;gap:6px;">
+    <label>水平旋转 (Azimuth): <span id="azVal">45</span>° <input id="azSlider" type="range" min="0" max="360" value="45" oninput="updateFreeCam()" style="width:100%;"></label>
+    <label>俯仰角 (Elevation): <span id="elVal">-28</span>° <input id="elSlider" type="range" min="-82" max="-8" value="-28" oninput="updateFreeCam()" style="width:100%;"></label>
+    <label>缩放距离 (Zoom): <span id="distVal">3.4</span>m <input id="distSlider" type="range" min="1.2" max="5.8" step="0.1" value="3.4" oninput="updateFreeCam()" style="width:100%;"></label>
+  </div>
+  <div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap;">
+    <button onclick="setCamPreset(45,-28,3.6)" style="flex:1;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:3px;font-size:11px;cursor:pointer;">全景</button>
+    <button onclick="setCamPreset(135,-24,3.2)" style="flex:1;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:3px;font-size:11px;cursor:pointer;">沙发角</button>
+    <button onclick="setCamPreset(225,-22,2.8)" style="flex:1;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:3px;font-size:11px;cursor:pointer;">书架角</button>
+    <button onclick="setCamPreset(90,-80,4.6)" style="flex:1;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:5px;padding:3px;font-size:11px;cursor:pointer;">俯视图</button>
+  </div>
+  <img id="freeCamImg" style="display:none;width:100%;border-radius:8px;margin-top:8px;border:1px solid #30363d;"/>
+</div>
+<script>
+let _fcTimer = null;
+function setCamPreset(az, el, dist){
+  document.getElementById('azSlider').value = az;
+  document.getElementById('elSlider').value = el;
+  document.getElementById('distSlider').value = dist;
+  updateFreeCam();
+}
+function updateFreeCam(){
+  const az = document.getElementById('azSlider').value;
+  const el = document.getElementById('elSlider').value;
+  const dist = document.getElementById('distSlider').value;
+  document.getElementById('azVal').textContent = az;
+  document.getElementById('elVal').textContent = el;
+  document.getElementById('distVal').textContent = dist;
+  clearTimeout(_fcTimer);
+  _fcTimer = setTimeout(async () => {
+    const r = await fetch('/api/free_cam', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({azimuth_deg: +az, elevation_deg: +el, distance_m: +dist})});
+    const j = await r.json();
+    if(j.ok && j._image_b64){
+      const img = document.getElementById('freeCamImg');
+      img.src = 'data:image/jpeg;base64,' + j._image_b64;
+      img.style.display = 'block';
+    }
+  }, 60);
+}
+async function openNativeMujoco(){
+  const r = await fetch('/api/open_mujoco', {method:'POST', headers:{'Content-Type':'application/json'}, body: '{}'});
+  const j = await r.json();
+  alert(j.ok ? '已在 Thor 桌面 (:1) 打开原生 MuJoCo 360° 自由漫游窗口！' : ('启动失败: ' + (j.error || '')));
+}
+</script>
 </body>
 </html>
 """
@@ -1178,6 +1231,46 @@ def make_handler(st: StudioState):
                 data = json.loads(body.decode("utf-8"))
             except Exception:
                 data = {}
+
+            if self.path == "/api/free_cam":
+                wid = data.get("world_id") or session.active_world_id
+                if not wid:
+                    self._send_json(400, {"ok": False, "error": "No active world yet"})
+                    return
+                res = rc_render_free_cam(
+                    wid,
+                    azimuth_deg=float(data.get("azimuth_deg", 45.0)),
+                    elevation_deg=float(data.get("elevation_deg", -28.0)),
+                    distance_m=float(data.get("distance_m", 3.4)),
+                    lookat=data.get("lookat"),
+                    fovy=float(data.get("fovy", 58.0)),
+                    width=int(data.get("width", 640)),
+                    height=int(data.get("height", 420)),
+                )
+                self._send_json(200, res)
+                return
+
+            if self.path == "/api/open_mujoco":
+                import subprocess as _sp
+                wid = data.get("world_id") or session.active_world_id
+                if not wid:
+                    self._send_json(400, {"ok": False, "error": "No active world yet"})
+                    return
+                ex = rc_export_xml(wid)
+                if not ex.get("ok"):
+                    self._send_json(500, ex)
+                    return
+                env_x = os.environ.copy()
+                env_x["DISPLAY"] = ":1"
+                env_x["XAUTHORITY"] = "/run/user/2002/gdm/Xauthority"
+                _sp.Popen(
+                    ["/home/li/projects/robocasa-ws/.venv/bin/python", "/home/li/projects/agentic-robotics/scripts/linux/explore_room_mujoco.py", "--xml", ex["xml_path"]],
+                    env=env_x,
+                    stdout=_sp.DEVNULL,
+                    stderr=_sp.DEVNULL,
+                )
+                self._send_json(200, {"ok": True, "xml_path": ex["xml_path"], "display": ":1"})
+                return
 
             if self.path == "/api/chat":
                 text = str(data.get("text", "")).strip()

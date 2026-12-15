@@ -40,7 +40,7 @@ if str(THIS_DIR) not in sys.path:
 from room_compiler import CompositionalRoomSpec
 from rule_engine import evaluate_rules, repair_objects_to_valid_surfaces, solve_rules
 from task_verifier import evaluate_task_spec, set_live_lighting, set_live_physics, _resolve_fixture, _resolve_obj_pos
-from furniture_library import compile_furniture_mjcf, get_room_preset
+from furniture_library import compile_furniture_mjcf, get_room_preset, resolve_furniture_overlaps, find_collision_free_robot_spawn
 from asset_catalog import search_catalog, resolve_gso_mjcf
 from robocasa_data_collector import (
     CAMERAS,
@@ -812,6 +812,129 @@ class LiveWorld:
         self.revision += 1
         return {"ok": True, "world_id": self.world_id, "revision": self.revision, **rep}
 
+    def check_penetrations(self, threshold_m: float = -0.008) -> Dict[str, Any]:
+        """Audit live MuJoCo contacts for severe interpenetration (clipping)."""
+        m, d = self.env.sim.model, self.env.sim.data
+        bad = []
+        for i in range(int(d.ncon)):
+            c = d.contact[i]
+            if float(c.dist) < threshold_m:
+                g1 = m.geom_id2name(int(c.geom1)) or f"geom_{c.geom1}"
+                g2 = m.geom_id2name(int(c.geom2)) or f"geom_{c.geom2}"
+                # Ignore internal self-contacts within the same robot/fixture prefix
+                p1, p2 = g1.split("_")[0], g2.split("_")[0]
+                if p1 == p2:
+                    continue
+                bad.append({"geom1": g1, "geom2": g2, "penetration_mm": round(-float(c.dist) * 1000.0, 2)})
+        return {"ok": len(bad) == 0, "severe_penetrations": len(bad), "details": bad[:12]}
+
+    def render_free_cam(
+        self,
+        azimuth_deg: float = 45.0,
+        elevation_deg: float = -28.0,
+        distance_m: float = 3.2,
+        lookat: Optional[List[float]] = None,
+        fovy: float = 58.0,
+        width: int = 512,
+        height: int = 384,
+        tag: str = "freecam",
+        include_b64: bool = True,
+    ) -> Dict[str, Any]:
+        """Render the live MuJoCo room from ANY 3D spherical orbit angle (zero XML reload, ~15ms)."""
+        import math as _m
+        m = self.env.sim.model
+        cam_name = "free_cam" if "free_cam" in m.camera_names else ("room_overview" if "room_overview" in m.camera_names else None)
+        if cam_name is None:
+            return {"ok": False, "error": "No free_cam/room_overview camera in active world."}
+        cid = m.camera_name2id(cam_name)
+        if lookat and len(lookat) == 3:
+            tgt = np.array([float(lookat[0]), float(lookat[1]), float(lookat[2])], dtype=np.float64)
+        else:
+            tgt = np.array([self.room_center[0], self.room_center[1], 0.72], dtype=np.float64)
+        az = _m.radians(float(azimuth_deg))
+        el = _m.radians(max(-85.0, min(-5.0, float(elevation_deg))))
+        dist = max(0.8, min(8.0, float(distance_m)))
+        # Eye position in spherical coordinates around lookat
+        ex = tgt[0] + dist * _m.cos(el) * _m.cos(az)
+        ey = tgt[1] + dist * _m.cos(el) * _m.sin(az)
+        ez = max(0.25, tgt[2] - dist * _m.sin(el))
+        if float(elevation_deg) > -65.0:
+            rw, rd, rh = self.room_dims
+            ex = min(max(ex, 0.14), rw - 0.14)
+            ey = min(max(ey, -rd + 0.14), -0.14)
+            ez = min(max(ez, 0.28), rh - 0.14)
+        eye = np.array([ex, ey, ez], dtype=np.float64)
+
+        fwd = tgt - eye
+        fwd = fwd / max(1e-6, np.linalg.norm(fwd))
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        if np.linalg.norm(right) < 1e-4:
+            right = np.array([1.0, 0.0, 0.0])
+        right = right / np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        # MuJoCo camera looks along -Z, with +X = right, +Y = up
+        R = np.column_stack([right, up, -fwd])
+        # Convert 3x3 rotation matrix to quaternion [w, x, y, z]
+        tr = R[0, 0] + R[1, 1] + R[2, 2]
+        if tr > 0:
+            S = _m.sqrt(tr + 1.0) * 2.0
+            qw = 0.25 * S
+            qx = (R[2, 1] - R[1, 2]) / S
+            qy = (R[0, 2] - R[2, 0]) / S
+            qz = (R[1, 0] - R[0, 1]) / S
+        elif (R[0, 0] > R[1, 1]) and (R[0, 0] > R[2, 2]):
+            S = _m.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+            qw = (R[2, 1] - R[1, 2]) / S
+            qx = 0.25 * S
+            qy = (R[0, 1] + R[1, 0]) / S
+            qz = (R[0, 2] + R[2, 0]) / S
+        elif R[1, 1] > R[2, 2]:
+            S = _m.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+            qw = (R[0, 2] - R[2, 0]) / S
+            qx = (R[0, 1] + R[1, 0]) / S
+            qy = 0.25 * S
+            qz = (R[1, 2] + R[2, 1]) / S
+        else:
+            S = _m.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+            qw = (R[1, 0] - R[0, 1]) / S
+            qx = (R[0, 2] + R[2, 0]) / S
+            qy = (R[1, 2] + R[2, 1]) / S
+            qz = 0.25 * S
+
+        m.cam_pos[cid] = eye
+        m.cam_quat[cid] = np.array([qw, qx, qy, qz], dtype=np.float64)
+        m.cam_fovy[cid] = float(fovy)
+        self.env.sim.forward()
+        img = self.env.sim.render(camera_name=cam_name, width=int(width), height=int(height))
+        im = Image.fromarray(np.flipud(img).copy())
+        out_p = self.work_dir / f"{tag}_az{int(azimuth_deg)}_el{int(elevation_deg)}.png"
+        im.save(out_p)
+        res = {
+            "ok": True,
+            "world_id": self.world_id,
+            "camera": cam_name,
+            "azimuth_deg": float(azimuth_deg),
+            "elevation_deg": float(elevation_deg),
+            "distance_m": dist,
+            "lookat": [round(float(v), 3) for v in tgt],
+            "eye": [round(float(v), 3) for v in eye],
+            "image_path": str(out_p),
+        }
+        if include_b64:
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            res["_image_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+        return res
+
+    def export_xml(self, out_path: Optional[str] = None) -> Dict[str, Any]:
+        p = Path(out_path) if out_path else (self.work_dir / f"{self.world_id}_live.xml")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        xml = self.env.model.get_xml()
+        if self.room_overview_cam_tag and 'name="room_overview"' not in xml:
+            xml = xml.replace("<worldbody>", "<worldbody>\n    " + self.room_overview_cam_tag, 1)
+        p.write_text(xml, encoding="utf-8")
+        return {"ok": True, "world_id": self.world_id, "xml_path": str(p)}
+
     def observe(self, tag: str = "obs", include_b64: bool = True) -> Dict[str, Any]:
         self._settle(1)
         pil_imgs = []
@@ -1137,6 +1260,12 @@ class WorldManager:
                     axes=payload.get("axes"),
                     target_object=payload.get("target_object"),
                 )
+            if action == "render_free_cam":
+                return w.render_free_cam(azimuth_deg=float(payload.get("azimuth_deg", 45.0)), elevation_deg=float(payload.get("elevation_deg", -28.0)), distance_m=float(payload.get("distance_m", 3.2)), lookat=payload.get("lookat"), fovy=float(payload.get("fovy", 58.0)), width=int(payload.get("width", 512)), height=int(payload.get("height", 384)), tag=str(payload.get("tag", "freecam")), include_b64=bool(payload.get("include_b64", True)))
+            if action == "check_penetrations":
+                return w.check_penetrations(threshold_m=float(payload.get("threshold_m", -0.008)))
+            if action == "export_xml":
+                return w.export_xml(out_path=payload.get("out_path"))
             if action == "add_furniture":
                 return w.add_furniture(payload.get("furniture") or payload)
             if action == "set_physics":
@@ -1228,6 +1357,15 @@ class WorldManager:
             )
         for st in (payload.get("stools") or []):
             spec.add_stool(float(st.get("x", 1.8)), float(st.get("y", -2.6)), float(st.get("yaw_deg", 0.0)))
+
+        if furniture_list:
+            furniture_list = resolve_furniture_overlaps(furniture_list, width_m=width_m, depth_m=depth_m)
+        from robocasa.utils import env_utils as _rc_eu
+        if not zones:
+            rx, ry, ryaw = find_collision_free_robot_spawn(furniture_list, width_m=width_m, depth_m=depth_m)
+            _rc_eu._EUA_CUSTOM_ROBOT_SPAWN = (rx, ry, ryaw)
+        else:
+            _rc_eu._EUA_CUSTOM_ROBOT_SPAWN = None
 
         layout_dict = spec.compile_layout_dict()
         ctrl = load_composite_controller_config(robot=robot)
@@ -1345,8 +1483,11 @@ class WorldManager:
                         s = surfs.get(sk) if sk else (surfs.get("top") or (next(iter(surfs.values())) if surfs else None))
                         if s:
                             cx, cy, cz = s["center"]
-                            dx = ((idx % 3) - 1) * 0.18
-                            return cx + dx, cy, cz + 0.015
+                            sw, sd = s["size"]
+                            step = ((idx % 3) - 1)
+                            if sw >= sd:
+                                return cx + step * min(0.18, sw * 0.28), cy, cz + 0.018
+                            return cx, cy + step * min(0.18, sd * 0.28), cz + 0.018
             # Default: primary table/desk surface
             for pref in ("coffee_table", "study_desk", "dining_table", "nightstand", "tv_console", "bookshelf"):
                 for k, m in furniture_meta.items():
@@ -1381,7 +1522,12 @@ class WorldManager:
         right = right / max(1e-6, np.linalg.norm(right))
         up = np.cross(right, fwd)
         xyaxes = f"{right[0]:.4f} {right[1]:.4f} {right[2]:.4f} {up[0]:.4f} {up[1]:.4f} {up[2]:.4f}"
-        cam_tag = f'<camera name="room_overview" pos="{cam_x} {cam_y} {cam_z}" xyaxes="{xyaxes}" fovy="58"/>'
+        cam_tag = (
+            f'<camera name="room_overview" pos="{cam_x} {cam_y} {cam_z}" xyaxes="{xyaxes}" fovy="58"/>\n    '
+            f'<camera name="free_cam" pos="{cam_x} {cam_y} {cam_z}" xyaxes="{xyaxes}" fovy="58"/>'
+        )
+        lw.room_center = [round(width_m * 0.5, 3), round(-depth_m * 0.45, 3)]
+        lw.room_dims = [width_m, depth_m, height_m]
         lw.room_overview_cam_tag = cam_tag
         if 'name="room_overview"' not in xml:
             xml = xml.replace("<worldbody>", "<worldbody>\n    " + cam_tag, 1)
@@ -1426,11 +1572,13 @@ class WorldManager:
         g["room_dimensions_m"] = [width_m, depth_m, height_m]
         g["zones_declared"] = sorted(list((zones or {}).keys()))
         g["custom_furniture_count"] = len(furniture_meta)
+        pen_audit = lw.check_penetrations()
         return {
             "ok": True,
             "world_id": wid,
             "from_scratch": True,
             "room_type": room_type,
+            "penetration_audit": pen_audit,
             "world_graph": g,
             "panel_path": obs_res.get("panel_path", ""),
             "_image_b64": obs_res.get("_image_b64", ""),

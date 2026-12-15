@@ -423,3 +423,39 @@ def rc_add_furniture(
         },
         timeout=60,
     )
+
+
+def rc_render_free_cam(
+    world_id: str,
+    azimuth_deg: float = 45.0,
+    elevation_deg: float = -28.0,
+    distance_m: float = 3.2,
+    lookat: Optional[List[float]] = None,
+    fovy: float = 58.0,
+    width: int = 512,
+    height: int = 384,
+    tag: str = "freecam",
+) -> Dict[str, Any]:
+    return _post_world(
+        "render_free_cam",
+        {
+            "world_id": world_id,
+            "azimuth_deg": azimuth_deg,
+            "elevation_deg": elevation_deg,
+            "distance_m": distance_m,
+            "lookat": lookat,
+            "fovy": fovy,
+            "width": width,
+            "height": height,
+            "tag": tag,
+        },
+        timeout=30,
+    )
+
+
+def rc_check_penetrations(world_id: str, threshold_m: float = -0.008) -> Dict[str, Any]:
+    return _post_world("check_penetrations", {"world_id": world_id, "threshold_m": threshold_m}, timeout=20)
+
+
+def rc_export_xml(world_id: str, out_path: Optional[str] = None) -> Dict[str, Any]:
+    return _post_world("export_xml", {"world_id": world_id, "out_path": out_path}, timeout=20)

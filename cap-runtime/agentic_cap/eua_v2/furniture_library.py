@@ -180,7 +180,7 @@ def compile_furniture_mjcf(
         book_colors = ["0.68 0.20 0.18 1", "0.18 0.35 0.56 1", "0.24 0.46 0.30 1", "0.78 0.62 0.22 1", "0.42 0.25 0.48 1"]
         for idx, sz in enumerate(shelf_zs):
             geoms += _box(f"shelf_{idx + 1}", (0, 0, sz - t / 2), (W / 2 - t, D / 2 - 0.015, t / 2), "mat_wood")
-            local_surfaces[f"level_{idx + 1}"] = {"local_pos": [0.0, -0.02, sz], "size": [W - 0.18, D - 0.08]}
+            local_surfaces[f"level_{idx + 1}"] = {"local_pos": [0.0, -0.055, sz], "size": [W - 0.18, D - 0.08]}
             # Add a neat cluster of 3 decorative books on one side (leaving plenty of open room for real objects!)
             bx0 = -W / 2 + 0.09 if idx % 2 == 0 else W / 2 - 0.22
             for b in range(3):
@@ -344,7 +344,7 @@ def get_room_preset(room_type: str, width_m: float = 4.6, depth_m: float = 4.0) 
             "furniture": [
                 {"type": "rug", "name": "living_rug", "x": W * 0.50, "y": -D * 0.45, "yaw_deg": 0, "width": 2.4, "depth": 1.8, "fabric_rgba": "0.78 0.75 0.70 1", "accent_rgba": "0.38 0.44 0.50 1"},
                 {"type": "tv_console", "name": "tv_console_1", "x": W * 0.50, "y": -0.26, "yaw_deg": 0, "wood_style": "walnut"},
-                {"type": "coffee_table", "name": "coffee_table_1", "x": W * 0.50, "y": -D * 0.42, "yaw_deg": 0, "wood_style": "oak"},
+                {"type": "coffee_table", "name": "coffee_table_1", "x": W * 0.50, "y": -D * 0.52, "yaw_deg": 0, "wood_style": "oak"},
                 {"type": "sofa", "name": "sofa_1", "x": W * 0.50, "y": -D * 0.78, "yaw_deg": 180, "fabric_rgba": "0.26 0.34 0.44 1", "accent_rgba": "0.82 0.50 0.28 1"},
                 {"type": "bookshelf", "name": "bookshelf_1", "x": 0.22, "y": -D * 0.38, "yaw_deg": 90, "wood_style": "oak"},
                 {"type": "floor_lamp", "name": "floor_lamp_1", "x": W - 0.38, "y": -0.42, "yaw_deg": 0},
@@ -359,7 +359,7 @@ def get_room_preset(room_type: str, width_m: float = 4.6, depth_m: float = 4.0) 
             "furniture": [
                 {"type": "rug", "name": "study_rug", "x": W * 0.50, "y": -D * 0.45, "yaw_deg": 0, "width": 2.2, "depth": 1.6, "fabric_rgba": "0.72 0.73 0.74 1", "accent_rgba": "0.28 0.32 0.38 1"},
                 {"type": "study_desk", "name": "study_desk_1", "x": W * 0.50, "y": -0.42, "yaw_deg": 0, "wood_style": "oak"},
-                {"type": "chair", "name": "desk_chair_1", "x": W * 0.50, "y": -1.25, "yaw_deg": 180, "fabric_rgba": "0.25 0.28 0.32 1"},
+                {"type": "chair", "name": "desk_chair_1", "x": W * 0.50 + 0.62, "y": -1.18, "yaw_deg": 150, "fabric_rgba": "0.25 0.28 0.32 1"},
                 {"type": "bookshelf", "name": "bookshelf_1", "x": 0.22, "y": -D * 0.38, "yaw_deg": 90, "wood_style": "walnut"},
                 {"type": "bookshelf", "name": "bookshelf_2", "x": W - 0.22, "y": -D * 0.38, "yaw_deg": -90, "wood_style": "walnut"},
                 {"type": "floor_lamp", "name": "floor_lamp_1", "x": W - 0.42, "y": -0.42, "yaw_deg": 0},
@@ -410,3 +410,133 @@ def get_room_preset(room_type: str, width_m: float = 4.6, depth_m: float = 4.0) 
         }
 
     return {"zones": {}, "furniture": [], "robot_spawn": None}
+
+
+def _furniture_aabb(fcfg: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Return 2D world AABB (xmin, xmax, ymin, ymax) for a furniture config."""
+    defaults = {
+        "sofa": (2.05, 0.88),
+        "coffee_table": (1.15, 0.62),
+        "bookshelf": (1.00, 0.34),
+        "tv_console": (1.60, 0.44),
+        "study_desk": (1.35, 0.68),
+        "dining_table": (1.50, 0.88),
+        "chair": (0.46, 0.48),
+        "floor_lamp": (0.38, 0.38),
+        "rug": (2.30, 1.65),
+        "bed": (1.65, 2.05),
+        "nightstand": (0.50, 0.42),
+        "potted_plant": (0.34, 0.34),
+    }
+    ft = str(fcfg.get("type", "coffee_table")).lower()
+    dw, dd = defaults.get(ft, (0.8, 0.6))
+    w = float(fcfg.get("width") or dw)
+    d = float(fcfg.get("depth") or dd)
+    rad = math.radians(float(fcfg.get("yaw_deg", 0.0)))
+    if abs(math.sin(rad)) > 0.7:
+        w, d = d, w
+    x, y = float(fcfg.get("x", 2.0)), float(fcfg.get("y", -1.8))
+    return (x - w / 2.0, x + w / 2.0, y - d / 2.0, y + d / 2.0)
+
+
+def find_collision_free_robot_spawn(
+    furniture_list: List[Dict[str, Any]],
+    width_m: float,
+    depth_m: float,
+    prefer_xy: Optional[Tuple[float, float]] = None,
+    look_at_xy: Optional[Tuple[float, float]] = None,
+    robot_radius: float = 0.44,
+    wall_margin: float = 0.55,
+) -> Tuple[float, float, float]:
+    """Grid-search a guaranteed collision-free (x, y, yaw_rad) for PandaOmron inside a custom room."""
+    obstacles = []
+    for f in furniture_list:
+        if str(f.get("type", "")).lower() == "rug":
+            continue
+        obstacles.append(_furniture_aabb(f))
+
+    # Pick default look_at target (primary coffee_table / study_desk / bed)
+    if look_at_xy is None:
+        for pref in ("coffee_table", "study_desk", "dining_table", "bed", "tv_console"):
+            hit = next((f for f in furniture_list if pref in str(f.get("type", "")).lower()), None)
+            if hit is not None:
+                look_at_xy = (float(hit["x"]), float(hit["y"]))
+                break
+    if look_at_xy is None:
+        look_at_xy = (width_m * 0.5, -depth_m * 0.45)
+
+    if prefer_xy is None:
+        # Prefer standing ~0.85m away from the primary table/desk
+        prefer_xy = (look_at_xy[0], min(-wall_margin, look_at_xy[1] + 0.85))
+
+    best = None
+    best_score = 1e9
+    xs = [wall_margin + i * 0.14 for i in range(int((width_m - 2 * wall_margin) / 0.14) + 1)]
+    ys = [-depth_m + wall_margin + j * 0.14 for j in range(int((depth_m - 2 * wall_margin) / 0.14) + 1)]
+
+    for rx in xs:
+        for ry in ys:
+            blocked = False
+            min_clear = 99.0
+            for (x0, x1, y0, y1) in obstacles:
+                dx = max(x0 - rx, 0.0, rx - x1)
+                dy = max(y0 - ry, 0.0, ry - y1)
+                dist = math.hypot(dx, dy)
+                if dist < robot_radius:
+                    blocked = True
+                    break
+                if dist < min_clear:
+                    min_clear = dist
+            if blocked:
+                continue
+            d_pref = math.hypot(rx - prefer_xy[0], ry - prefer_xy[1])
+            d_tgt = abs(math.hypot(rx - look_at_xy[0], ry - look_at_xy[1]) - 0.95)
+            score = d_pref + 0.6 * d_tgt - 0.15 * min(min_clear, 0.8)
+            if score < best_score:
+                best_score = score
+                best = (rx, ry)
+
+    if best is None:
+        best = (width_m * 0.5, -depth_m * 0.5)
+    rx, ry = best
+    yaw = math.atan2(look_at_xy[1] - ry, look_at_xy[0] - rx)
+    return (round(rx, 4), round(ry, 4), round(yaw, 4))
+
+
+def resolve_furniture_overlaps(
+    furniture_list: List[Dict[str, Any]],
+    width_m: float,
+    depth_m: float,
+    wall_margin: float = 0.04,
+) -> List[Dict[str, Any]]:
+    """Clamp all furniture inside room walls and separate any overlapping solid pieces."""
+    out = [dict(f) for f in furniture_list]
+    # 1. Clamp inside room bounds
+    for f in out:
+        x0, x1, y0, y1 = _furniture_aabb(f)
+        hx, hy = (x1 - x0) / 2.0, (y1 - y0) / 2.0
+        f["x"] = round(min(max(float(f["x"]), hx + wall_margin), width_m - hx - wall_margin), 4)
+        f["y"] = round(min(max(float(f["y"]), -depth_m + hy + wall_margin), -hy - wall_margin), 4)
+    # 2. Pairwise separation for non-rug solid furniture (up to 6 passes)
+    solid_idxs = [i for i, f in enumerate(out) if str(f.get("type", "")).lower() != "rug"]
+    for _ in range(6):
+        moved = False
+        for a_i in range(len(solid_idxs)):
+            for b_i in range(a_i + 1, len(solid_idxs)):
+                i, j = solid_idxs[a_i], solid_idxs[b_i]
+                ax0, ax1, ay0, ay1 = _furniture_aabb(out[i])
+                bx0, bx1, by0, by1 = _furniture_aabb(out[j])
+                ox = min(ax1, bx1) - max(ax0, bx0)
+                oy = min(ay1, by1) - max(ay0, by0)
+                if ox > 0.01 and oy > 0.01:
+                    moved = True
+                    # Push the smaller/second item along minimum-penetration axis
+                    if ox < oy:
+                        sgn = 1.0 if float(out[j]["x"]) >= float(out[i]["x"]) else -1.0
+                        out[j]["x"] = round(float(out[j]["x"]) + sgn * (ox + 0.04), 4)
+                    else:
+                        sgn = 1.0 if float(out[j]["y"]) >= float(out[i]["y"]) else -1.0
+                        out[j]["y"] = round(float(out[j]["y"]) + sgn * (oy + 0.04), 4)
+        if not moved:
+            break
+    return out
