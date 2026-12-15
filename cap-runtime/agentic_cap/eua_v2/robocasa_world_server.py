@@ -165,7 +165,7 @@ class LiveWorld:
             "revision": self.revision,
             "task": self.task,
             "task_language": ep_meta.get("lang", ""),
-            "layout_id": int(getattr(self.env, "layout_id", self.layout_id)),
+            "layout_id": int(getattr(self.env, "layout_id", -99)) if isinstance(getattr(self.env, "layout_id", -99), (int, np.integer)) else -99,
             "style_id": int(getattr(self.env, "style_id", self.style_id)),
             "seed": self.seed,
             "obj_registries": self.obj_registries,
