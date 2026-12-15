@@ -25,7 +25,7 @@ except ImportError:
 
 from .asset_spec import AssetSpec, MATERIAL_DENSITY_KG_M3, MATERIAL_FRICTION
 
-ROBOSUITE_TEXTURES = Path(robosuite.__file__).resolve().parent / "models/assets/textures"
+ROBOSUITE_TEXTURES = (Path(robosuite.__file__).resolve().parent / "models/assets/textures" if robosuite is not None else Path("/nonexistent/robosuite/textures"))
 
 MATERIAL_DEFAULT_TEXTURE = {
     "ceramic": "ceramic.png",

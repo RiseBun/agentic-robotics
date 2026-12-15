@@ -19,7 +19,7 @@ try:
 except ImportError:
     robosuite = None
 
-ROBOSUITE_TEXTURES = Path(robosuite.__file__).resolve().parent / "models/assets/textures"
+ROBOSUITE_TEXTURES = (Path(robosuite.__file__).resolve().parent / "models/assets/textures" if robosuite is not None else Path("/nonexistent/robosuite/textures"))
 
 TRAIN_TABLE_TEXTURES = [
     "light-wood.png",
