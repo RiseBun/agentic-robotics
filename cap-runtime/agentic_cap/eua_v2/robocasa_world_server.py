@@ -38,6 +38,7 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
 from room_compiler import CompositionalRoomSpec
+from rule_engine import evaluate_rules, repair_objects_to_valid_surfaces, solve_rules
 from robocasa_data_collector import (
     CAMERAS,
     EpisodeRecorder,
@@ -547,9 +548,34 @@ class LiveWorld:
         self.style_id = int(getattr(self.env, "style_id", style_id))
         self._migrate_live_state(saved)
         self._settle(6)
+        rep = repair_objects_to_valid_surfaces(self.env, edge_margin_m=0.06, min_clearance_m=0.055, only_invalid=True)
+        if rep.get("repaired_count", 0) > 0:
+            self._settle(6)
         self.revision += 1
         self.edit_history.append({"rev": self.revision, "op": "change_style", "from_style": old_style, "to_style": self.style_id})
         return {"ok": True, "world_id": self.world_id, "revision": self.revision, "from_style": old_style, "to_style": self.style_id}
+
+    def apply_rules(self, rule_spec: Dict[str, Any], auto_solve: bool = True) -> Dict[str, Any]:
+        solve_res = None
+        if auto_solve:
+            solve_res = solve_rules(self.env, self.obs, rule_spec)
+            self._settle(10)
+            self.revision += 1
+            self.edit_history.append({"rev": self.revision, "op": "apply_rules", "actions": solve_res.get("actions_taken", [])})
+        eval_res = evaluate_rules(self.env, self.obs, rule_spec)
+        return {
+            "ok": eval_res["ok"],
+            "world_id": self.world_id,
+            "revision": self.revision,
+            "solved": solve_res,
+            "evaluation": eval_res,
+        }
+
+    def repair_world(self, edge_margin_m: float = 0.06, min_clearance_m: float = 0.055) -> Dict[str, Any]:
+        rep = repair_objects_to_valid_surfaces(self.env, edge_margin_m=edge_margin_m, min_clearance_m=min_clearance_m, only_invalid=False)
+        self._settle(8)
+        self.revision += 1
+        return {"ok": True, "world_id": self.world_id, "revision": self.revision, **rep}
 
     def observe(self, tag: str = "obs", include_b64: bool = True) -> Dict[str, Any]:
         self._settle(1)
@@ -792,6 +818,10 @@ class WorldManager:
                 return w.remove_object(object_id=str(payload["object_id"]))
             if action == "change_style":
                 return w.change_style(style_id=int(payload["style_id"]))
+            if action == "apply_rules":
+                return w.apply_rules(rule_spec=payload.get("rule_spec") or {}, auto_solve=bool(payload.get("auto_solve", True)))
+            if action == "repair_world":
+                return w.repair_world(edge_margin_m=float(payload.get("edge_margin_m", 0.06)), min_clearance_m=float(payload.get("min_clearance_m", 0.055)))
             if action == "observe":
                 return w.observe(tag=str(payload.get("tag", "obs")), include_b64=bool(payload.get("include_b64", True)))
             if action == "verify_6layer":

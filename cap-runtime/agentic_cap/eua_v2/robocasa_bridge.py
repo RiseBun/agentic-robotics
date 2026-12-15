@@ -309,3 +309,11 @@ def rc_design_room_from_scratch(
         },
         timeout=180,
     )
+
+
+def rc_apply_rules(world_id: str, rule_spec: Dict[str, Any], auto_solve: bool = True) -> Dict[str, Any]:
+    return _post_world("apply_rules", {"world_id": world_id, "rule_spec": rule_spec, "auto_solve": auto_solve}, timeout=120)
+
+
+def rc_repair_world(world_id: str, edge_margin_m: float = 0.06, min_clearance_m: float = 0.055) -> Dict[str, Any]:
+    return _post_world("repair_world", {"world_id": world_id, "edge_margin_m": edge_margin_m, "min_clearance_m": min_clearance_m}, timeout=60)

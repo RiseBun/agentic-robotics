@@ -44,6 +44,8 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_remove_object,
     rc_change_style,
     rc_design_room_from_scratch,
+    rc_apply_rules,
+    rc_repair_world,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -271,6 +273,35 @@ STUDIO_TOOLS = [
                 "type": "object",
                 "properties": {"style_id": {"type": "integer", "description": "New style ID 1..61"}},
                 "required": ["style_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_apply_rules",
+            "description": "Fill the declarative RuleSpec template and let the deterministic neuro-symbolic solver solve + audit all rules (architecture_rules: min_aisle_width/door_swing_clearance/vertical_pair; spatial_rules: on_surface/relative/min_clearance; perception_task_rules: occlusion/reachable). Returns per-rule PASS/FAIL + exact measured values.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "rule_spec": {"type": "object", "description": "Dict with optional keys: architecture_rules, spatial_rules, perception_task_rules"},
+                    "auto_solve": {"type": "boolean", "default": True},
+                },
+                "required": ["rule_spec"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_repair_world",
+            "description": "Run Tier-1 deterministic physical self-repair: project fallen/out-of-bounds objects onto nearest valid counter with safe edge margin and push apart any overlapping objects.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "edge_margin_m": {"type": "number", "default": 0.06},
+                    "min_clearance_m": {"type": "number", "default": 0.055},
+                },
             },
         },
     },
@@ -578,6 +609,24 @@ class StudioState:
                 res["panel_path"] = obs.get("panel_path")
                 if obs.get("_image_b64"):
                     res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_apply_rules":
+            res = rc_apply_rules(wid, rule_spec=args.get("rule_spec") or {}, auto_solve=bool(args.get("auto_solve", True)))
+            obs = rc_observe(wid, tag="rules")
+            self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+            res["panel_path"] = obs.get("panel_path")
+            if obs.get("_image_b64"):
+                res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_repair_world":
+            res = rc_repair_world(wid, edge_margin_m=float(args.get("edge_margin_m", 0.06)), min_clearance_m=float(args.get("min_clearance_m", 0.055)))
+            obs = rc_observe(wid, tag="repaired")
+            self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+            res["panel_path"] = obs.get("panel_path")
+            if obs.get("_image_b64"):
+                res["_image_b64"] = obs["_image_b64"]
             return res
 
         if name == "rc_collect_data":
