@@ -38,6 +38,26 @@ RULE_TEMPLATE_EXAMPLE: Dict[str, Any] = {
 }
 
 
+
+def _pick(d: Dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return default
+
+
+def _norm_group(name: str) -> str:
+    s = str(name).lower()
+    if "island" in s:
+        return "island"
+    if "north" in s or "main" in s:
+        return "main_group"
+    if "west" in s or "left" in s:
+        return "left_group"
+    if "east" in s or "right" in s:
+        return "right_group"
+    return s
+
 def _base_R(obs: Dict[str, Any]) -> np.ndarray:
     return Rotation.from_quat(obs["robot0_base_quat"]).as_matrix()
 
@@ -242,7 +262,7 @@ def solve_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> Dic
     for r in rule_spec.get("spatial_rules", []):
         rtype = str(r.get("type", "")).lower()
         if rtype == "on_surface":
-            oid = str(r["object"])
+            oid = str(_pick(r, "object", "object_id", "subject", "source", "obj", "obj_a", "item", "target", default=""))
             pos = _get_obj_pos(env, oid)
             if pos is not None:
                 margin = float(r.get("edge_margin_m", 0.06))
@@ -253,10 +273,10 @@ def solve_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> Dic
                     _set_obj_pos(env, oid, np.array([nx, ny, b["top_z"] + 0.04], dtype=np.float64))
                     actions_taken.append(f"on_surface({oid} -> {b['id']})")
         elif rtype == "relative":
-            oid = str(r["object"])
-            anchor = str(r["anchor"])
+            oid = str(_pick(r, "object", "object_id", "subject", "source", "obj", "obj_a", "item", "target", default=""))
+            anchor = str(_pick(r, "anchor", "anchor_id", "reference", "ref", "target", default=""))
             rel = str(r.get("relation", "left_of"))
-            dist = float(r.get("distance_m", 0.14))
+            dist = float(_pick(r, "distance_m", "distance", "offset_m", default=0.14))
             apos = _get_obj_pos(env, anchor)
             if apos is None:
                 _, fx = _resolve_fixture(env, anchor)
@@ -288,9 +308,9 @@ def solve_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> Dic
     for r in rule_spec.get("perception_task_rules", []):
         rtype = str(r.get("type", "")).lower()
         if rtype == "occlusion":
-            target_id = str(r["target"])
-            occ_id = str(r["occluder"])
-            lo, hi = r.get("ratio_range", [0.35, 0.70])
+            target_id = str(_pick(r, "target", "target_id", "target_object", "object", default=""))
+            occ_id = str(_pick(r, "occluder", "occluder_id", "occluder_object", "blocker", default=""))
+            rr = _pick(r, "ratio_range", "occlusion_range", "range"); lo, hi = (rr[0], rr[1]) if isinstance(rr, (list, tuple)) and len(rr) >= 2 else (float(_pick(r, "min_ratio", "ratio_min", default=0.30)), float(_pick(r, "max_ratio", "ratio_max", default=0.75)))
             desired_ratio = 0.5 * (float(lo) + float(hi))
             tpos = _get_obj_pos(env, target_id)
             opos = _get_obj_pos(env, occ_id)
@@ -318,7 +338,7 @@ def solve_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> Dic
     min_clr = 0.045
     for r in rule_spec.get("spatial_rules", []):
         if str(r.get("type", "")).lower() == "min_clearance":
-            min_clr = max(min_clr, float(r.get("min_m", 0.045)))
+            min_clr = max(min_clr, float(_pick(r, "min_m", "min_distance_m", "min_clearance_m", "min", default=0.045)))
     rep = repair_objects_to_valid_surfaces(env, edge_margin_m=0.05, min_clearance_m=min_clr, only_invalid=True)
     env.sim.forward()
     return {"ok": True, "actions_taken": actions_taken, "tier1_repair": rep}
@@ -335,8 +355,8 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
     for r in rule_spec.get("architecture_rules", []):
         rtype = str(r.get("type", "")).lower()
         if rtype == "min_aisle_width":
-            g_a, g_b = r.get("between", ["main_group", "island_group"])
-            min_m = float(r.get("min_m", 1.0))
+            btw = _pick(r, "between", "groups", "fixtures"); g_a, g_b = (_norm_group(btw[0]), _norm_group(btw[1])) if isinstance(btw, (list, tuple)) and len(btw) >= 2 else (_norm_group(_pick(r, "fixture_a", "group_a", default="main_group")), _norm_group(_pick(r, "fixture_b", "group_b", default="island")))
+            min_m = float(_pick(r, "min_m", "min_width_m", "min_distance_m", "min", default=1.0))
             ba = [b for b in boxes if g_a.lower() in b["id"].lower()]
             bb = [b for b in boxes if g_b.lower() in b["id"].lower()]
             if ba and bb:
@@ -361,8 +381,8 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
             else:
                 results.append({"tier": "architecture", "rule": r, "passed": False, "detail": f"fixture '{r.get('fixture')}' not found"})
         elif rtype == "vertical_pair":
-            ln, lf = _resolve_fixture(env, str(r.get("lower", "stove")))
-            un, uf = _resolve_fixture(env, str(r.get("upper", "microwave")))
+            ln, lf = _resolve_fixture(env, str(_pick(r, "lower", "lower_fixture", "bottom", "fixture_a", default="stove")))
+            un, uf = _resolve_fixture(env, str(_pick(r, "upper", "upper_fixture", "top", "fixture_b", default="microwave")))
             tol = float(r.get("max_xy_err_m", 0.25))
             if lf is not None and uf is not None:
                 err_xy = round(float(np.linalg.norm(np.asarray(lf.pos)[:2] - np.asarray(uf.pos)[:2])), 4)
@@ -375,7 +395,7 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
     for r in rule_spec.get("spatial_rules", []):
         rtype = str(r.get("type", "")).lower()
         if rtype == "on_surface":
-            oid = str(r["object"])
+            oid = str(_pick(r, "object", "object_id", "subject", "source", "obj", "obj_a", "item", "target", default=""))
             margin = float(r.get("edge_margin_m", 0.04))
             pos = _get_obj_pos(env, oid)
             b = _nearest_counter_box(boxes, pos[:2], preferred_name=r.get("surface")) if pos is not None else None
@@ -388,9 +408,9 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
             else:
                 results.append({"tier": "spatial", "rule": r, "passed": False, "detail": f"object '{oid}' or surface missing"})
         elif rtype == "relative":
-            oid = str(r["object"])
-            anchor = str(r["anchor"])
-            target_d = float(r.get("distance_m", 0.14))
+            oid = str(_pick(r, "object", "object_id", "subject", "source", "obj", "obj_a", "item", "target", default=""))
+            anchor = str(_pick(r, "anchor", "anchor_id", "reference", "ref", "target", default=""))
+            target_d = float(_pick(r, "distance_m", "distance", "offset_m", default=0.14))
             tol = float(r.get("tol_m", 0.06))
             p_o = _get_obj_pos(env, oid)
             p_a = _get_obj_pos(env, anchor)
@@ -400,7 +420,7 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
             else:
                 results.append({"tier": "spatial", "rule": r, "passed": False, "detail": f"missing {oid} or {anchor}"})
         elif rtype == "min_clearance":
-            min_m = float(r.get("min_m", 0.04))
+            min_m = float(_pick(r, "min_m", "min_distance_m", "min_clearance_m", "min", default=0.04))
             oids = list(env.objects.keys())
             min_found = 99.0
             for i in range(len(oids)):
@@ -416,8 +436,8 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
     for r in rule_spec.get("perception_task_rules", []):
         rtype = str(r.get("type", "")).lower()
         if rtype == "occlusion":
-            tid, oid = str(r["target"]), str(r["occluder"])
-            lo, hi = r.get("ratio_range", [0.25, 0.85])
+            tid, oid = str(_pick(r, "target", "target_id", "target_object", "object", default="")), str(_pick(r, "occluder", "occluder_id", "occluder_object", "blocker", default=""))
+            rr = _pick(r, "ratio_range", "occlusion_range", "range"); lo, hi = (rr[0], rr[1]) if isinstance(rr, (list, tuple)) and len(rr) >= 2 else (float(_pick(r, "min_ratio", "ratio_min", default=0.25)), float(_pick(r, "max_ratio", "ratio_max", default=0.85)))
             pt, po = _get_obj_pos(env, tid), _get_obj_pos(env, oid)
             if pt is not None and po is not None:
                 ratio = _compute_occlusion_ratio(cam_pos, pt, po)
@@ -425,7 +445,7 @@ def evaluate_rules(env: Any, obs: Dict[str, Any], rule_spec: Dict[str, Any]) -> 
             else:
                 results.append({"tier": "perception", "rule": r, "passed": False, "detail": f"missing {tid} or {oid}"})
         elif rtype == "reachable":
-            oid = str(r["object"])
+            oid = str(_pick(r, "object", "object_id", "subject", "source", "obj", "obj_a", "item", "target", default=""))
             max_xy = float(r.get("max_xy_m", 2.5))
             po = _get_obj_pos(env, oid)
             if po is not None:
