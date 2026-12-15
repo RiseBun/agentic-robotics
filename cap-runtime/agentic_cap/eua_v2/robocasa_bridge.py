@@ -345,3 +345,31 @@ def rc_generate_variants(
         {"world_id": world_id, "out_dir": out_dir, "axes": axes, "target_object": target_object},
         timeout=240,
     )
+
+
+def rc_set_physics(
+    world_id: str,
+    target_id: str,
+    mass_kg: Optional[float] = None,
+    friction: Optional[float] = None,
+    damping: Optional[float] = None,
+) -> Dict[str, Any]:
+    return _post_world("set_physics", {"world_id": world_id, "target_id": target_id, "mass_kg": mass_kg, "friction": friction, "damping": damping}, timeout=30)
+
+
+def rc_set_lighting(
+    world_id: str,
+    intensity: Optional[float] = None,
+    ambient: Optional[float] = None,
+    color_rgb: Optional[List[float]] = None,
+    light_pos_offset: Optional[List[float]] = None,
+) -> Dict[str, Any]:
+    return _post_world("set_lighting", {"world_id": world_id, "intensity": intensity, "ambient": ambient, "color_rgb": color_rgb, "light_pos_offset": light_pos_offset}, timeout=30)
+
+
+def rc_define_task(world_id: str, goals: List[Dict[str, Any]], language: str = "") -> Dict[str, Any]:
+    return _post_world("define_task", {"world_id": world_id, "goals": goals, "language": language}, timeout=30)
+
+
+def rc_check_task(world_id: str) -> Dict[str, Any]:
+    return _post_world("check_task", {"world_id": world_id}, timeout=30)

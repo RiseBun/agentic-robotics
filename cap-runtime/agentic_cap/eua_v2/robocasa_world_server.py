@@ -39,6 +39,7 @@ if str(THIS_DIR) not in sys.path:
 
 from room_compiler import CompositionalRoomSpec
 from rule_engine import evaluate_rules, repair_objects_to_valid_surfaces, solve_rules
+from task_verifier import evaluate_task_spec, set_live_lighting, set_live_physics, _resolve_fixture, _resolve_obj_pos
 from robocasa_data_collector import (
     CAMERAS,
     EpisodeRecorder,
@@ -83,6 +84,7 @@ class LiveWorld:
         self.last_verification: Optional[Dict[str, Any]] = None
         self.last_execution_ok: bool = False
         self.last_dataset_dir: str = ""
+        self.custom_task_spec: Optional[Dict[str, Any]] = None
 
     def _settle(self, steps: int = 8) -> None:
         zero = np.zeros(self.env.action_dim, dtype=np.float64)
@@ -687,6 +689,48 @@ class LiveWorld:
             self.restore(base_snap)
             self.snapshots.pop(base_snap, None)
 
+    def set_physics(
+        self,
+        target_id: str,
+        mass_kg: Optional[float] = None,
+        friction: Optional[float] = None,
+        damping: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        res = set_live_physics(self.env, target_id=target_id, mass_kg=mass_kg, friction=friction, damping=damping)
+        if res.get("ok"):
+            self._settle(4)
+            self.revision += 1
+            self.edit_history.append({"rev": self.revision, "op": "set_physics", **res})
+        return {"world_id": self.world_id, "revision": self.revision, **res}
+
+    def set_lighting(
+        self,
+        intensity: Optional[float] = None,
+        ambient: Optional[float] = None,
+        color_rgb: Optional[List[float]] = None,
+        light_pos_offset: Optional[List[float]] = None,
+    ) -> Dict[str, Any]:
+        res = set_live_lighting(self.env, intensity=intensity, ambient=ambient, color_rgb=color_rgb, light_pos_offset=light_pos_offset)
+        if res.get("ok"):
+            self._settle(1)
+            self.revision += 1
+            self.edit_history.append({"rev": self.revision, "op": "set_lighting", **res})
+        return {"world_id": self.world_id, "revision": self.revision, **res}
+
+    def define_task(self, goals: List[Dict[str, Any]], language: str = "") -> Dict[str, Any]:
+        self.custom_task_spec = {"language": language, "goals": goals}
+        ev = evaluate_task_spec(self.env, self.custom_task_spec)
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "define_task", "language": language, "num_goals": len(goals)})
+        return {"ok": True, "world_id": self.world_id, "revision": self.revision, "task_spec": self.custom_task_spec, "initial_eval": ev}
+
+    def check_task(self) -> Dict[str, Any]:
+        if self.custom_task_spec:
+            ev = evaluate_task_spec(self.env, self.custom_task_spec)
+            return {"world_id": self.world_id, "revision": self.revision, "mode": "custom_task_verifier", **ev}
+        ok = bool(self.env._check_success()) if hasattr(self.env, "_check_success") else False
+        return {"ok": ok, "world_id": self.world_id, "revision": self.revision, "mode": "robocasa_native"}
+
     def apply_rules(self, rule_spec: Dict[str, Any], auto_solve: bool = True) -> Dict[str, Any]:
         solve_res = None
         if auto_solve:
@@ -845,6 +889,46 @@ class LiveWorld:
         return report
 
     def _execute_current_world_episode(self, record: bool = True) -> Tuple[bool, Optional[EpisodeRecorder], Dict[str, Any]]:
+        if self.custom_task_spec and self.custom_task_spec.get("goals"):
+            g0 = self.custom_task_spec["goals"][0]
+            oid = str(g0.get("object") or g0.get("object_id") or "")
+            cname = str(g0.get("container") or g0.get("target") or g0.get("fixture") or "")
+            obj_p = _resolve_obj_pos(self.env, oid)
+            _, fx = _resolve_fixture(self.env, cname)
+            if obj_p is not None and fx is not None:
+                rec = EpisodeRecorder(self.env)
+                obs = self.obs
+                dest_p = np.asarray(fx.pos, dtype=float)
+                drop_dz = 0.12 if str(g0.get("predicate", "inside")).lower() == "inside" else float(fx.size[2]) * 0.5 + 0.08
+                obs = _move_base_to_xy(rec, obs, obj_p[:2], grip=-1.0, standoff=0.46)
+                obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.14]), grip=-1.0)
+                obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, -0.010]), grip=-1.0)
+                obs = _hold_grip(rec, obs, grip=1.0, steps=22)
+                lift_z = max(float(obj_p[2]) + 0.24, float(dest_p[2]) + drop_dz + 0.08)
+                obs = _move_eef_to(rec, obs, np.array([obj_p[0], obj_p[1], lift_z]), grip=1.0, max_steps=90)
+                cur_obj_p = _resolve_obj_pos(self.env, oid)
+                lifted_m = float(cur_obj_p[2] - obj_p[2]) if cur_obj_p is not None else 0.0
+                obs = _move_base_to_xy(rec, obs, dest_p[:2], grip=1.0, standoff=0.46)
+                obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], lift_z]), grip=1.0, max_steps=85)
+                obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], dest_p[2] + drop_dz]), grip=1.0, max_steps=85)
+                obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
+                obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], lift_z]), grip=-1.0, max_steps=35)
+                self.obs = obs
+                ev = evaluate_task_spec(self.env, self.custom_task_spec)
+                ok = bool(ev["ok"])
+                meta = {
+                    "world_id": self.world_id,
+                    "revision": self.revision,
+                    "task": self.task,
+                    "lang": self.custom_task_spec.get("language") or f"Place {oid} into {cname}",
+                    "layout_id": -99,
+                    "style_id": self.style_id,
+                    "lifted_m": round(lifted_m, 4),
+                    "steps": len(rec.actions),
+                    "success": ok,
+                    "verifier_eval": ev,
+                }
+                return ok, (rec if record else None), meta
         ok, rec, meta = run_pick_place_episode(self.env, self.task, obs=self.obs)
         meta["world_id"] = self.world_id
         meta["revision"] = self.revision
@@ -964,6 +1048,24 @@ class WorldManager:
                     axes=payload.get("axes"),
                     target_object=payload.get("target_object"),
                 )
+            if action == "set_physics":
+                return w.set_physics(
+                    target_id=str(payload["target_id"]),
+                    mass_kg=payload.get("mass_kg"),
+                    friction=payload.get("friction"),
+                    damping=payload.get("damping"),
+                )
+            if action == "set_lighting":
+                return w.set_lighting(
+                    intensity=payload.get("intensity"),
+                    ambient=payload.get("ambient"),
+                    color_rgb=payload.get("color_rgb"),
+                    light_pos_offset=payload.get("light_pos_offset"),
+                )
+            if action == "define_task":
+                return w.define_task(goals=payload.get("goals") or [], language=str(payload.get("language", "")))
+            if action == "check_task":
+                return w.check_task()
             if action == "apply_rules":
                 return w.apply_rules(rule_spec=payload.get("rule_spec") or {}, auto_solve=bool(payload.get("auto_solve", True)))
             if action == "repair_world":

@@ -46,6 +46,10 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_design_room_from_scratch,
     rc_apply_rules,
     rc_repair_world,
+    rc_set_physics,
+    rc_set_lighting,
+    rc_define_task,
+    rc_check_task,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -303,6 +307,62 @@ STUDIO_TOOLS = [
                     "min_clearance_m": {"type": "number", "default": 0.055},
                 },
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_set_physics",
+            "description": "Live-edit MuJoCo dynamics of an object or fixture (mass_kg with inertia scaling, sliding friction, joint damping) without recompiling.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_id": {"type": "string"},
+                    "mass_kg": {"type": "number"},
+                    "friction": {"type": "number"},
+                    "damping": {"type": "number"},
+                },
+                "required": ["target_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_set_lighting",
+            "description": "Live-edit room lighting intensity (e.g. 0.3..1.4), ambient level, RGB tint [r,g,b], or light_pos_offset [dx,dy,dz].",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "intensity": {"type": "number"},
+                    "ambient": {"type": "number"},
+                    "color_rgb": {"type": "array", "items": {"type": "number"}},
+                    "light_pos_offset": {"type": "array", "items": {"type": "number"}},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_define_task",
+            "description": "Attach a dynamic verifiable TaskSpec (goals: [{predicate: 'inside'|'on_top'|'door_state'|'near', object, container/target/fixture}]) to any from-scratch room so it can be auto-verified and collected into LeRobot v2.1.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "language": {"type": "string"},
+                    "goals": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["goals"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_check_task",
+            "description": "Evaluate whether the active room currently satisfies its bound TaskSpec (or RoboCasa native success check).",
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -628,6 +688,25 @@ class StudioState:
             if obs.get("_image_b64"):
                 res["_image_b64"] = obs["_image_b64"]
             return res
+
+        if name == "rc_set_physics":
+            return rc_set_physics(wid, target_id=str(args["target_id"]), mass_kg=args.get("mass_kg"), friction=args.get("friction"), damping=args.get("damping"))
+
+        if name == "rc_set_lighting":
+            res = rc_set_lighting(wid, intensity=args.get("intensity"), ambient=args.get("ambient"), color_rgb=args.get("color_rgb"), light_pos_offset=args.get("light_pos_offset"))
+            if res.get("ok"):
+                obs = rc_observe(wid, tag="lighting")
+                self._refresh_world_meta(wid, panel_path=obs.get("panel_path"))
+                res["panel_path"] = obs.get("panel_path")
+                if obs.get("_image_b64"):
+                    res["_image_b64"] = obs["_image_b64"]
+            return res
+
+        if name == "rc_define_task":
+            return rc_define_task(wid, goals=args.get("goals") or [], language=str(args.get("language", "")))
+
+        if name == "rc_check_task":
+            return rc_check_task(wid)
 
         if name == "rc_collect_data":
             out_dir = str(self.session_dir / wid / str(args.get("out_subdir", "lerobot_exact")))
