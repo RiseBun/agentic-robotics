@@ -14,7 +14,10 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-import mujoco
+try:
+    import mujoco
+except ImportError:
+    mujoco = None
 import numpy as np
 
 from .asset_spec import AssetSpec

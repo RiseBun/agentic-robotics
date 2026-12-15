@@ -24,7 +24,10 @@ from pathlib import Path
 from typing import Any
 
 import h5py
-import mujoco
+try:
+    import mujoco
+except ImportError:
+    mujoco = None
 import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
