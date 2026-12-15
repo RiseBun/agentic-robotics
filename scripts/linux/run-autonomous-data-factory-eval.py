@@ -250,11 +250,12 @@ def main():
             contract = EnvContract(
                 scene_id=dm["id"],
                 scene_spec_path=str(spec_path),
-                seed=dm["seed"],
                 task_language=spec_json.get("task_language", ""),
-                target_id=goal_j.get("target_id", ""),
-                destination_id=goal_j.get("destination_id", ""),
-                relation=goal_j.get("relation", "on"),
+                seed=dm["seed"],
+                curriculum_level=2,
+                targeted_hypothesis="eua_v2_autonomous_demand",
+                collection_mode="rua_seed",
+                physics_validated=True,
             )
             try:
                 ro = run_rua_on_contract(contract, repo_root=REPO_ROOT, out_dir=wdir / "rua_v3", max_decisions=12, record_dataset=True)

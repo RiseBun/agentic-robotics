@@ -112,6 +112,20 @@ class Sim2RealDataFactoryTests(unittest.TestCase):
             self.assertTrue(val["valid"])
             self.assertEqual(val["total_frames"], n)
 
+            # Exercise the exact invocation used by run-autonomous-data-factory-eval.
+            import json
+            import subprocess
+            import sys
+            cli_out = td / "factory"
+            proc = subprocess.run(
+                [sys.executable, str(exp_path), "--h5", str(h5p), "--out", str(cli_out),
+                 "--repo-id", "local/eua2_autonomous_factory"],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(json.loads((cli_out / "meta/info.json").read_text())["repo_id"],
+                             "local/eua2_autonomous_factory")
+            self.assertIn('"valid": true', proc.stdout)
+
 
 
     def test_procedural_assets_and_hybrid_engine(self):

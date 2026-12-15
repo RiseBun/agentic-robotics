@@ -53,7 +53,7 @@ class Video2SimRegistry:
             task_id=0,
             task_name=scene_name,
             task_ref=f"{suite}:{scene_name}",
-            language=str(self.spec.get("task_language", "Pick the object and place it on the plate")),
+            language=str(self.spec.get("task_language") or "Inspect the scene before defining a task"),
             family=suite,
             bddl_path=self.spec_path,
             init_state_count=0,
@@ -69,7 +69,7 @@ class Video2SimRegistry:
         return []
 
 
-def _build_env_class():
+def _build_env_class(*, preview_only=False):
     from robosuite.environments.manipulation.single_arm_env import SingleArmEnv
     from robosuite.models.arenas import TableArena
     from robosuite.models.objects import MujocoXMLObject
@@ -281,7 +281,8 @@ def _build_env_class():
                         *q_wxyz,
                     ]))
                 self.sim.forward()
-                settle(self)
+                if not preview_only:
+                    settle(self)
                 return
             rng = np.random.RandomState(self._v2s_seed)
             rand_cfg = self.spec.get("randomization", {})
@@ -375,7 +376,7 @@ class Video2SimEnvWrapper:
 
         controller_name = kwargs.get("controller", "JOINT_POSITION")
         controller_configs = suite.load_controller_config(default_controller=controller_name)
-        env_cls = _build_env_class()
+        env_cls = _build_env_class(preview_only=kwargs.get("preview_only", False))
         self.env = env_cls(
             scene_spec_path=scene_spec_path,
             controller_configs=controller_configs,
@@ -424,6 +425,7 @@ def make_video2sim_adapter(
     camera_height: int = 480,
     camera_width: int = 640,
     horizon: int = 20000,
+    preview_only: bool = False,
 ):
     from cap_harness.libero.adapter import LiberoAdapter
 
@@ -431,7 +433,7 @@ def make_video2sim_adapter(
     registry = Video2SimRegistry(spec_path)
 
     def _factory(**kwargs: Any):
-        return Video2SimEnvWrapper(spec_path, **kwargs)
+        return Video2SimEnvWrapper(spec_path, preview_only=preview_only, **kwargs)
 
     return LiberoAdapter(
         registry=registry,

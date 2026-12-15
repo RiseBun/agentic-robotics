@@ -1,0 +1,136 @@
+{
+  "categories": {
+    "cat1_from_scratch": {
+      "passed": 4,
+      "total": 4,
+      "rate": 1.0
+    },
+    "cat2_structural": {
+      "passed": 4,
+      "total": 4,
+      "rate": 1.0
+    },
+    "cat3_rule_solver": {
+      "passed": 4,
+      "total": 4,
+      "rate": 1.0
+    },
+    "cat4_variants": {
+      "passed": 4,
+      "total": 4,
+      "rate": 1.0,
+      "exact_rollback_zero_drift": true
+    }
+  },
+  "cases": [
+    {
+      "cat": "cat1_from_scratch",
+      "id": "c1_single_wall",
+      "ok": true,
+      "fixtures": 30,
+      "sec": 5.8
+    },
+    {
+      "cat": "cat1_from_scratch",
+      "id": "c1_l_shaped",
+      "ok": true,
+      "fixtures": 36,
+      "sec": 3.9
+    },
+    {
+      "cat": "cat1_from_scratch",
+      "id": "c1_island_modern",
+      "ok": true,
+      "fixtures": 34,
+      "sec": 4.53
+    },
+    {
+      "cat": "cat1_from_scratch",
+      "id": "c1_u_shaped",
+      "ok": true,
+      "fixtures": 40,
+      "sec": 4.92
+    },
+    {
+      "cat": "cat2_structural",
+      "id": "c2_insert_mug",
+      "ok": true
+    },
+    {
+      "cat": "cat2_structural",
+      "id": "c2_replace_apple",
+      "ok": true
+    },
+    {
+      "cat": "cat2_structural",
+      "id": "c2_style_swap_autorepair",
+      "ok": true
+    },
+    {
+      "cat": "cat2_structural",
+      "id": "c2_blender_mjcf_inject",
+      "ok": true,
+      "panel": "/home/li/projects/agentic-robotics/research/eua32_benchmark_16case_20261215/c2_structural_live/blender_injected_rev4_panel.png"
+    },
+    {
+      "cat": "cat3_rule_solver",
+      "id": "c3_arch_aisle_pair",
+      "ok": true,
+      "passed_rules": 2,
+      "total_rules": 2
+    },
+    {
+      "cat": "cat3_rule_solver",
+      "id": "c3_spatial_left_of",
+      "ok": true,
+      "passed_rules": 3,
+      "total_rules": 3
+    },
+    {
+      "cat": "cat3_rule_solver",
+      "id": "c3_spatial_right_of",
+      "ok": true,
+      "passed_rules": 2,
+      "total_rules": 2
+    },
+    {
+      "cat": "cat3_rule_solver",
+      "id": "c3_occlusion_reachable",
+      "ok": true,
+      "passed_rules": 2,
+      "total_rules": 2
+    },
+    {
+      "cat": "cat4_variants",
+      "id": "V1_position_shift",
+      "ok": true,
+      "axis": "position_shift"
+    },
+    {
+      "cat": "cat4_variants",
+      "id": "V2_door_angle",
+      "ok": true,
+      "axis": "door_angle"
+    },
+    {
+      "cat": "cat4_variants",
+      "id": "V3_style_swap",
+      "ok": true,
+      "axis": "style_swap"
+    },
+    {
+      "cat": "cat4_variants",
+      "id": "V4_occlusion",
+      "ok": true,
+      "axis": "occlusion"
+    }
+  ],
+  "summary": {
+    "total_passed": 16,
+    "total_cases": 16,
+    "overall_pass_rate": 1.0,
+    "wall_sec": 51.91,
+    "variants_gallery": "/home/li/projects/agentic-robotics/research/eua32_benchmark_16case_20261215/eua32_variants_gallery.png",
+    "blender_panel": "/home/li/projects/agentic-robotics/research/eua32_benchmark_16case_20261215/c2_structural_live/blender_injected_rev4_panel.png"
+  }
+}

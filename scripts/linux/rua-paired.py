@@ -34,7 +34,7 @@ def run(item):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("levels", nargs="+", choices=["r1", "r2", "r3", "base"])
+    parser.add_argument("levels", nargs="+", choices=["r1", "r2", "r3", "base", "r3_sync"])
     parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     parser.add_argument("--out", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--indices", type=int, nargs="+")

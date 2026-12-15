@@ -59,6 +59,7 @@ def export_h5_to_lerobot_v2(
     fps: int = 20,
     robot_type: str = "franka_panda",
     chunk_size: int = 1000,
+    repo_id: str | None = None,
 ) -> dict[str, Any]:
     h5_path = Path(h5_path).resolve()
     out_dir = Path(out_dir).resolve()
@@ -225,6 +226,8 @@ def export_h5_to_lerobot_v2(
             "index": {"dtype": "int64", "shape": [1], "names": None},
         },
     }
+    if repo_id:
+        info["repo_id"] = repo_id
     (meta_dir / "info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     return info
 
@@ -273,11 +276,12 @@ def main():
     ap.add_argument("--h5", required=True, help="Input curated HDF5 file")
     ap.add_argument("--out", required=True, help="Output LeRobot v2.1 dataset directory")
     ap.add_argument("--fps", type=int, default=20)
+    ap.add_argument("--repo-id", help="Local dataset identifier in info.json. Does not upload data.")
     ap.add_argument("--validate", action="store_true")
     args = ap.parse_args()
-    info = export_h5_to_lerobot_v2(args.h5, args.out, fps=args.fps)
+    info = export_h5_to_lerobot_v2(args.h5, args.out, fps=args.fps, repo_id=args.repo_id)
     print(json.dumps({"exported": {k: info[k] for k in ("codebase_version", "total_episodes", "total_frames", "total_tasks", "fps")}}, indent=2))
-    if args.validate:
+    if args.validate or args.repo_id:
         v = validate_lerobot_v2(args.out)
         print(json.dumps({"validated": v}, indent=2))
 

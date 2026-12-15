@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import math
 import shutil
+import re
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -299,6 +301,7 @@ def _build_lid_collision_geoms(
 def compile_blender_bundle_to_assetspecs(
     bundle_dir: str | Path,
     *,
+    source: str = "blender",
     name: str,
     visual_name: str,
     material: str = "ceramic",
@@ -307,6 +310,8 @@ def compile_blender_bundle_to_assetspecs(
     """Convert exported Blender OBJ files (`<name>_body.obj` and optional `<name>_lid.obj`)
     into validated, robosuite-compatible MuJoCo MJCFs and `AssetSpec` objects."""
     out = Path(bundle_dir).resolve()
+    manifest = out / f"{name}_manifest.json"
+    version = json.loads(manifest.read_text(encoding="utf-8")).get("blender_version") if manifest.exists() else None
     tex_path = _resolve_tex(material)
     density = MATERIAL_DENSITY_KG_M3.get(material, 2300.0)
     fric = MATERIAL_FRICTION.get(material, [0.75, 0.005, 0.0001])
@@ -360,11 +365,13 @@ def compile_blender_bundle_to_assetspecs(
 """,
             encoding="utf-8",
         )
+        if suffix == "body" and not col_meta.get("handle_points_local"):
+            grasp_modes = ["rim_grasp"]
         aff = {"grasp_modes": grasp_modes, **col_meta}
         specs.append(
             AssetSpec(
                 id=asset_id,
-                source="blender_4090",
+                source=source,
                 role="graspable",
                 visual_name=role_label,
                 xml_path=str(xml_p),
@@ -375,7 +382,7 @@ def compile_blender_bundle_to_assetspecs(
                 material={"name": material, "texture": tex_path, "rgba": list(color_rgba)},
                 dynamics={"density_kg_m3": density, "friction": fric},
                 affordance=aff,
-                provenance={"generator": "blender_4.2.3_headless_4090", "obj_path": str(obj_p)},
+                provenance={"generator": "blender_worker", "blender_version": version, "obj_path": str(obj_p)},
             )
         )
     return specs
@@ -398,20 +405,32 @@ def build_asset_remote_matpool(
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     name = recipe["name"]
-    recipe_b64 = base64.b64encode(json.dumps(recipe).encode("utf-8")).decode("ascii")
-    remote_script = (
-        f"set -e; BASE={remote_blender_dir}; OUT=$BASE/outputs/{name}; mkdir -p $OUT; "
-        f"echo {recipe_b64} | base64 -d > $OUT/recipe.json; "
-        f"{remote_python} $BASE/blender_worker.py -- --recipe $OUT/recipe.json --out $OUT >/dev/null; "
-        f"tar -czf - -C $BASE/outputs {name}"
-    )
-    res = subprocess.run(["ssh", "-o", "ServerAliveInterval=30", ssh_host, remote_script], capture_output=True, check=True)
-    with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:gz") as tf:
-        tf.extractall(out)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise ValueError("Use an alphanumeric asset ID with optional _ or -")
+    if os.environ.get("EUA_BLENDER_LOCAL") == "1":
+        bundle = out / name
+        bundle.mkdir(exist_ok=True)
+        recipe_path = bundle / "recipe.json"
+        recipe_path.write_text(json.dumps(recipe), encoding="utf-8")
+        subprocess.run([remote_python, str(Path(remote_blender_dir) / "blender_worker.py"),
+                        "--", "--recipe", str(recipe_path), "--out", str(bundle)],
+                       check=True, capture_output=True, timeout=120)
+    else:
+        recipe_b64 = base64.b64encode(json.dumps(recipe).encode("utf-8")).decode("ascii")
+        remote_script = (
+            f"set -e; BASE={remote_blender_dir}; OUT=$BASE/outputs/{name}; mkdir -p $OUT; "
+            f"echo {recipe_b64} | base64 -d > $OUT/recipe.json; "
+            f"{remote_python} $BASE/blender_worker.py -- --recipe $OUT/recipe.json --out $OUT >/dev/null; "
+            f"tar -czf - -C $BASE/outputs {name}"
+        )
+        res = subprocess.run(["ssh", "-o", "ServerAliveInterval=30", ssh_host, remote_script], capture_output=True, check=True)
+        with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:gz") as tf:
+            tf.extractall(out)
 
     rgba = tuple(float(v) for v in recipe.get("color_rgb", [0.16, 0.42, 0.82])[:3]) + (1.0,)
     return compile_blender_bundle_to_assetspecs(
         out / name,
+        source="blender_matpool",
         name=name,
         visual_name=recipe.get("visual_name", name.replace("_", " ")),
         material=recipe.get("material", "ceramic"),
@@ -460,6 +479,7 @@ def build_asset_remote_4090(
     rgba = tuple(float(v) for v in recipe.get("color_rgb", [0.16, 0.42, 0.82])[:3]) + (1.0,)
     return compile_blender_bundle_to_assetspecs(
         out / name,
+        source="blender_4090",
         name=name,
         visual_name=recipe.get("visual_name", name.replace("_", " ")),
         material=recipe.get("material", "ceramic"),

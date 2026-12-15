@@ -1,0 +1,3420 @@
+{
+  "schema": "eua_asset_catalog.v1",
+  "summary": {
+    "total_catalog_entries": 231,
+    "parametric_furniture_types": 12,
+    "gso_non_kitchen_models": 45,
+    "robocasa_object_categories": 150,
+    "robocasa_object_instances": 1836,
+    "robocasa_fixture_families": 19,
+    "blender_custom_assets": 5,
+    "supported_room_types": [
+      "kitchen",
+      "living_room",
+      "study",
+      "bedroom",
+      "open_living_kitchen",
+      "custom"
+    ]
+  },
+  "entries": [
+    {
+      "id": "furniture:sofa",
+      "name": "sofa",
+      "category": "sofa",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        2.05,
+        0.88,
+        0.82
+      ],
+      "support_surfaces": [
+        "seat"
+      ],
+      "description": "Modern 3-seat upholstered sofa with plush cushions, armrests, and throw pillows",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:coffee_table",
+      "name": "coffee_table",
+      "category": "coffee_table",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        1.15,
+        0.62,
+        0.46
+      ],
+      "support_surfaces": [
+        "top",
+        "lower_shelf"
+      ],
+      "description": "Two-tier walnut/oak coffee table with upper tabletop and lower storage shelf",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:bookshelf",
+      "name": "bookshelf",
+      "category": "bookshelf",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        1.0,
+        0.34,
+        1.75
+      ],
+      "support_surfaces": [
+        "level_1",
+        "level_2",
+        "level_3",
+        "level_4",
+        "top"
+      ],
+      "description": "4-tier open wooden bookcase with decorative book accents and interactive shelf surfaces",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:tv_console",
+      "name": "tv_console",
+      "category": "tv_console",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        1.6,
+        0.44,
+        0.5
+      ],
+      "support_surfaces": [
+        "top"
+      ],
+      "description": "Low wide media console with cabinet doors, handles, open bay, and optional widescreen TV",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:study_desk",
+      "name": "study_desk",
+      "category": "study_desk",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        1.35,
+        0.68,
+        0.75
+      ],
+      "support_surfaces": [
+        "top"
+      ],
+      "description": "Modern study/office desk with 3-drawer pedestal, steel legs, and optional monitor",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:dining_table",
+      "name": "dining_table",
+      "category": "dining_table",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "dining",
+        "open_living_kitchen",
+        "kitchen"
+      ],
+      "size_m": [
+        1.5,
+        0.88,
+        0.76
+      ],
+      "support_surfaces": [
+        "top"
+      ],
+      "description": "Solid wood 4-seat dining table",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:chair",
+      "name": "chair",
+      "category": "chair",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "study",
+        "dining",
+        "bedroom",
+        "living_room"
+      ],
+      "size_m": [
+        0.46,
+        0.48,
+        0.86
+      ],
+      "support_surfaces": [
+        "seat"
+      ],
+      "description": "Wooden frame chair with upholstered seat cushion and backrest",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:floor_lamp",
+      "name": "floor_lamp",
+      "category": "floor_lamp",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        0.38,
+        0.38,
+        1.62
+      ],
+      "support_surfaces": [],
+      "description": "Tall Scandinavian floor lamp with linen shade and warm glowing bulb",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:rug",
+      "name": "rug",
+      "category": "rug",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        2.3,
+        1.65,
+        0.008
+      ],
+      "support_surfaces": [
+        "top"
+      ],
+      "description": "Low-profile woven area rug with contrasting border",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:bed",
+      "name": "bed",
+      "category": "bed",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "bedroom"
+      ],
+      "size_m": [
+        1.65,
+        2.05,
+        0.95
+      ],
+      "support_surfaces": [
+        "mattress"
+      ],
+      "description": "Modern double bed with upholstered headboard, mattress, folded duvet, and 2 pillows",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:nightstand",
+      "name": "nightstand",
+      "category": "nightstand",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "bedroom"
+      ],
+      "size_m": [
+        0.5,
+        0.42,
+        0.54
+      ],
+      "support_surfaces": [
+        "top"
+      ],
+      "description": "Two-drawer bedside nightstand with metal pulls",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "furniture:potted_plant",
+      "name": "potted_plant",
+      "category": "potted_plant",
+      "kind": "furniture",
+      "source": "parametric_furniture",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "size_m": [
+        0.34,
+        0.34,
+        0.72
+      ],
+      "support_surfaces": [],
+      "description": "Ceramic planter pot with multi-leaf indoor green foliage",
+      "spawn_method": "furniture_library"
+    },
+    {
+      "id": "gso:2_of_Jenga_Classic_Game",
+      "name": "2_of_Jenga_Classic_Game",
+      "category": "decor_toy",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.079,
+        0.084,
+        0.292
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/2_of_Jenga_Classic_Game/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:3M_Vinyl_Tape_Green_1_x_36_yd",
+      "name": "3M_Vinyl_Tape_Green_1_x_36_yd",
+      "category": "desk_organizer",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.111,
+        0.11,
+        0.027
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/3M_Vinyl_Tape_Green_1_x_36_yd/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:50_BLOCKS",
+      "name": "50_BLOCKS",
+      "category": "decor_toy",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.356,
+        0.146,
+        0.111
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/50_BLOCKS/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:ACE_Coffee_Mug_Kristen_16_oz_cup",
+      "name": "ACE_Coffee_Mug_Kristen_16_oz_cup",
+      "category": "mug",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "kitchen"
+      ],
+      "size_m": [
+        0.126,
+        0.091,
+        0.135
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/ACE_Coffee_Mug_Kristen_16_oz_cup/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Android_Figure_Chrome",
+      "name": "Android_Figure_Chrome",
+      "category": "decor_toy",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.069,
+        0.046,
+        0.081
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Android_Figure_Chrome/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Android_Figure_Orange",
+      "name": "Android_Figure_Orange",
+      "category": "decor_toy",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.066,
+        0.046,
+        0.081
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Android_Figure_Orange/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Aroma_Stainless_Steel_Milk_Frother_2_Cup",
+      "name": "Aroma_Stainless_Steel_Milk_Frother_2_Cup",
+      "category": "mug",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "kitchen"
+      ],
+      "size_m": [
+        0.142,
+        0.158,
+        0.148
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Aroma_Stainless_Steel_Milk_Frother_2_Cup/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Asus_80211ac_DualBand_Gigabit_Wireless_Router_RTAC68R",
+      "name": "Asus_80211ac_DualBand_Gigabit_Wireless_Router_RTAC68R",
+      "category": "electronics",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study"
+      ],
+      "size_m": [
+        0.319,
+        0.099,
+        0.239
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Asus_80211ac_DualBand_Gigabit_Wireless_Router_RTAC68R/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:BAGEL_WITH_CHEESE",
+      "name": "BAGEL_WITH_CHEESE",
+      "category": "household_item",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.134,
+        0.132,
+        0.033
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/BAGEL_WITH_CHEESE/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:BATHROOM_FURNITURE_SET_1",
+      "name": "BATHROOM_FURNITURE_SET_1",
+      "category": "plant_pot",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.167,
+        0.21,
+        0.149
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/BATHROOM_FURNITURE_SET_1/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:BIA_Porcelain_Ramekin_With_Glazed_Rim_35_45_oz_cup",
+      "name": "BIA_Porcelain_Ramekin_With_Glazed_Rim_35_45_oz_cup",
+      "category": "mug",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "kitchen"
+      ],
+      "size_m": [
+        0.089,
+        0.089,
+        0.043
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/BIA_Porcelain_Ramekin_With_Glazed_Rim_35_45_oz_cup/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Baby_Elements_Stacking_Cups",
+      "name": "Baby_Elements_Stacking_Cups",
+      "category": "mug",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "kitchen"
+      ],
+      "size_m": [
+        0.103,
+        0.103,
+        0.346
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Baby_Elements_Stacking_Cups/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Big_Dot_Aqua_Pencil_Case",
+      "name": "Big_Dot_Aqua_Pencil_Case",
+      "category": "desk_organizer",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.208,
+        0.089,
+        0.096
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Big_Dot_Aqua_Pencil_Case/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Big_Dot_Pink_Pencil_Case",
+      "name": "Big_Dot_Pink_Pencil_Case",
+      "category": "desk_organizer",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.214,
+        0.097,
+        0.1
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Big_Dot_Pink_Pencil_Case/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Cootie_Game_tDhURNbfU5J",
+      "name": "Cootie_Game_tDhURNbfU5J",
+      "category": "plant_pot",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.141,
+        0.139,
+        0.27
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Cootie_Game_tDhURNbfU5J/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Crosley_Alarm_Clock_Vintage_Metal",
+      "name": "Crosley_Alarm_Clock_Vintage_Metal",
+      "category": "clock",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.109,
+        0.054,
+        0.162
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Crosley_Alarm_Clock_Vintage_Metal/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Crunch_Girl_Scouts_Candy_Bars_Peanut_Butter_Creme_78_oz_box",
+      "name": "Crunch_Girl_Scouts_Candy_Bars_Peanut_Butter_Creme_78_oz_box",
+      "category": "storage_bin",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.139,
+        0.063,
+        0.164
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Crunch_Girl_Scouts_Candy_Bars_Peanut_Butter_Creme_78_oz_box/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Curver_Storage_Bin_Black_Small",
+      "name": "Curver_Storage_Bin_Black_Small",
+      "category": "storage_bin",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.286,
+        0.193,
+        0.134
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Curver_Storage_Bin_Black_Small/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:DINNING_ROOM_FURNITURE_SET_1",
+      "name": "DINNING_ROOM_FURNITURE_SET_1",
+      "category": "plant_pot",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.191,
+        0.189,
+        0.098
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/DINNING_ROOM_FURNITURE_SET_1/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:DPC_Handmade_Hat_Brown",
+      "name": "DPC_Handmade_Hat_Brown",
+      "category": "storage_bin",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.318,
+        0.354,
+        0.143
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/DPC_Handmade_Hat_Brown/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Design_Ideas_Drawer_Store_Organizer",
+      "name": "Design_Ideas_Drawer_Store_Organizer",
+      "category": "desk_organizer",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.307,
+        0.151,
+        0.057
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Design_Ideas_Drawer_Store_Organizer/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Deskstar_Desk_Top_Hard_Drive_1_TB",
+      "name": "Deskstar_Desk_Top_Hard_Drive_1_TB",
+      "category": "electronics",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study"
+      ],
+      "size_m": [
+        0.155,
+        0.077,
+        0.199
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Deskstar_Desk_Top_Hard_Drive_1_TB/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Eat_to_Live_The_Amazing_NutrientRich_Program_for_Fast_and_Sustained_Weight_Loss_Revised_Edition_Book",
+      "name": "Eat_to_Live_The_Amazing_NutrientRich_Program_for_Fast_and_Sustained_Weight_Loss_Revised_Edition_Book",
+      "category": "book",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.141,
+        0.051,
+        0.21
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Eat_to_Live_The_Amazing_NutrientRich_Program_for_Fast_and_Sustained_Weight_Loss_Revised_Edition_Book/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Ecoforms_Plant_Container_URN_NAT",
+      "name": "Ecoforms_Plant_Container_URN_NAT",
+      "category": "plant_pot",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.149,
+        0.149,
+        0.16
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Ecoforms_Plant_Container_URN_NAT/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:HeavyDuty_Flashlight",
+      "name": "HeavyDuty_Flashlight",
+      "category": "electronics",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study"
+      ],
+      "size_m": [
+        0.078,
+        0.078,
+        0.229
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/HeavyDuty_Flashlight/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:HyperX_Cloud_II_Headset_Gun_Metal",
+      "name": "HyperX_Cloud_II_Headset_Gun_Metal",
+      "category": "headphone",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.245,
+        0.127,
+        0.33
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/HyperX_Cloud_II_Headset_Gun_Metal/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:HyperX_Cloud_II_Headset_Red",
+      "name": "HyperX_Cloud_II_Headset_Red",
+      "category": "headphone",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.246,
+        0.124,
+        0.331
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/HyperX_Cloud_II_Headset_Red/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:JBL_Charge_Speaker_portable_wireless_wired_Green",
+      "name": "JBL_Charge_Speaker_portable_wireless_wired_Green",
+      "category": "speaker",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.176,
+        0.073,
+        0.075
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/JBL_Charge_Speaker_portable_wireless_wired_Green/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Kanex_MultiSync_Wireless_Keyboard",
+      "name": "Kanex_MultiSync_Wireless_Keyboard",
+      "category": "keyboard",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.442,
+        0.124,
+        0.024
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Kanex_MultiSync_Wireless_Keyboard/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Logitech_Ultimate_Ears_Boom_Wireless_Speaker_Night_Black",
+      "name": "Logitech_Ultimate_Ears_Boom_Wireless_Speaker_Night_Black",
+      "category": "speaker",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.106,
+        0.104,
+        0.261
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Logitech_Ultimate_Ears_Boom_Wireless_Speaker_Night_Black/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:MOVING_MOUSE_PW_6PCSSET",
+      "name": "MOVING_MOUSE_PW_6PCSSET",
+      "category": "mouse",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.178,
+        0.158,
+        0.034
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/MOVING_MOUSE_PW_6PCSSET/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Melissa_Doug_Shape_Sorting_Clock",
+      "name": "Melissa_Doug_Shape_Sorting_Clock",
+      "category": "clock",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.306,
+        0.305,
+        0.06
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Melissa_Doug_Shape_Sorting_Clock/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Netgear_Ac1750_Router_Wireless_Dual_Band_Gigabit_Router",
+      "name": "Netgear_Ac1750_Router_Wireless_Dual_Band_Gigabit_Router",
+      "category": "electronics",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study"
+      ],
+      "size_m": [
+        0.348,
+        0.089,
+        0.26
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Netgear_Ac1750_Router_Wireless_Dual_Band_Gigabit_Router/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Netgear_N750_Wireless_Dual_Band_Gigabit_Router",
+      "name": "Netgear_N750_Wireless_Dual_Band_Gigabit_Router",
+      "category": "electronics",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study"
+      ],
+      "size_m": [
+        0.296,
+        0.072,
+        0.266
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Netgear_N750_Wireless_Dual_Band_Gigabit_Router/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Pony_C_Clamp_1440",
+      "name": "Pony_C_Clamp_1440",
+      "category": "household_item",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.202,
+        0.173,
+        0.027
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Pony_C_Clamp_1440/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Abyssus_Ambidextrous_Gaming_Mouse",
+      "name": "Razer_Abyssus_Ambidextrous_Gaming_Mouse",
+      "category": "mouse",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.101,
+        0.146,
+        0.038
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Abyssus_Ambidextrous_Gaming_Mouse/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_BlackWidow_Stealth_2014_Keyboard_07VFzIVabgh",
+      "name": "Razer_BlackWidow_Stealth_2014_Keyboard_07VFzIVabgh",
+      "category": "keyboard",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.472,
+        0.246,
+        0.094
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_BlackWidow_Stealth_2014_Keyboard_07VFzIVabgh/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_BlackWidow_Ultimate_2014_Mechanical_Gaming_Keyboard",
+      "name": "Razer_BlackWidow_Ultimate_2014_Mechanical_Gaming_Keyboard",
+      "category": "keyboard",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.471,
+        0.299,
+        0.049
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_BlackWidow_Ultimate_2014_Mechanical_Gaming_Keyboard/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Blackwidow_Tournament_Edition_Keyboard",
+      "name": "Razer_Blackwidow_Tournament_Edition_Keyboard",
+      "category": "keyboard",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.366,
+        0.22,
+        0.047
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Blackwidow_Tournament_Edition_Keyboard/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Goliathus_Control_Edition_Small_Soft_Gaming_Mouse_Mat",
+      "name": "Razer_Goliathus_Control_Edition_Small_Soft_Gaming_Mouse_Mat",
+      "category": "mouse",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.273,
+        0.22,
+        0.01
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Goliathus_Control_Edition_Small_Soft_Gaming_Mouse_Mat/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Kraken_71_Chroma_headset_Full_size_Black",
+      "name": "Razer_Kraken_71_Chroma_headset_Full_size_Black",
+      "category": "headphone",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.225,
+        0.12,
+        0.259
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Kraken_71_Chroma_headset_Full_size_Black/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Kraken_Pro_headset_Full_size_Black",
+      "name": "Razer_Kraken_Pro_headset_Full_size_Black",
+      "category": "headphone",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study",
+        "living_room",
+        "bedroom"
+      ],
+      "size_m": [
+        0.179,
+        0.136,
+        0.29
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Kraken_Pro_headset_Full_size_Black/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Razer_Naga_MMO_Gaming_Mouse",
+      "name": "Razer_Naga_MMO_Gaming_Mouse",
+      "category": "mouse",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "study"
+      ],
+      "size_m": [
+        0.075,
+        0.255,
+        0.043
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Razer_Naga_MMO_Gaming_Mouse/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Travel_Mate_P_series_Notebook",
+      "name": "Travel_Mate_P_series_Notebook",
+      "category": "book",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.333,
+        0.375,
+        0.194
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Travel_Mate_P_series_Notebook/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "gso:Victor_Reversible_Bookend",
+      "name": "Victor_Reversible_Bookend",
+      "category": "book",
+      "kind": "object",
+      "source": "gso_non_kitchen",
+      "rooms": [
+        "living_room",
+        "study",
+        "bedroom"
+      ],
+      "size_m": [
+        0.235,
+        0.109,
+        0.236
+      ],
+      "mjcf_path": "/home/li/projects/robocasa-ws/gso_assets/models/Victor_Reversible_Bookend/robosuite_object.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "robocasa_objaverse:alcohol",
+      "name": "alcohol",
+      "category": "alcohol",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:apple",
+      "name": "apple",
+      "category": "apple",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 22,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:avocado",
+      "name": "avocado",
+      "category": "avocado",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bagel",
+      "name": "bagel",
+      "category": "bagel",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 9,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bagged_food",
+      "name": "bagged_food",
+      "category": "bagged_food",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 9,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:baguette",
+      "name": "baguette",
+      "category": "baguette",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:banana",
+      "name": "banana",
+      "category": "banana",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 23,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bar",
+      "name": "bar",
+      "category": "bar",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bar_soap",
+      "name": "bar_soap",
+      "category": "bar_soap",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:beer",
+      "name": "beer",
+      "category": "beer",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 17,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bell_pepper",
+      "name": "bell_pepper",
+      "category": "bell_pepper",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bottled_drink",
+      "name": "bottled_drink",
+      "category": "bottled_drink",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 5,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bottled_water",
+      "name": "bottled_water",
+      "category": "bottled_water",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 14,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bowl",
+      "name": "bowl",
+      "category": "bowl",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 20,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:boxed_drink",
+      "name": "boxed_drink",
+      "category": "boxed_drink",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:boxed_food",
+      "name": "boxed_food",
+      "category": "boxed_food",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:bread",
+      "name": "bread",
+      "category": "bread",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 20,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:broccoli",
+      "name": "broccoli",
+      "category": "broccoli",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 3,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cake",
+      "name": "cake",
+      "category": "cake",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:can",
+      "name": "can",
+      "category": "can",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 14,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:candle",
+      "name": "candle",
+      "category": "candle",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 15,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:canned_food",
+      "name": "canned_food",
+      "category": "canned_food",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:carrot",
+      "name": "carrot",
+      "category": "carrot",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cereal",
+      "name": "cereal",
+      "category": "cereal",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 14,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cheese",
+      "name": "cheese",
+      "category": "cheese",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 9,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:chips",
+      "name": "chips",
+      "category": "chips",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:chocolate",
+      "name": "chocolate",
+      "category": "chocolate",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 15,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:coffee_cup",
+      "name": "coffee_cup",
+      "category": "coffee_cup",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 18,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:condiment",
+      "name": "condiment",
+      "category": "condiment",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 3,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:corn",
+      "name": "corn",
+      "category": "corn",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:croissant",
+      "name": "croissant",
+      "category": "croissant",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cucumber",
+      "name": "cucumber",
+      "category": "cucumber",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cup",
+      "name": "cup",
+      "category": "cup",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cupcake",
+      "name": "cupcake",
+      "category": "cupcake",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:cutting_board",
+      "name": "cutting_board",
+      "category": "cutting_board",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:donut",
+      "name": "donut",
+      "category": "donut",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:egg",
+      "name": "egg",
+      "category": "egg",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 13,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:eggplant",
+      "name": "eggplant",
+      "category": "eggplant",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 5,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:fish",
+      "name": "fish",
+      "category": "fish",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:fork",
+      "name": "fork",
+      "category": "fork",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:garlic",
+      "name": "garlic",
+      "category": "garlic",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 5,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:hot_dog",
+      "name": "hot_dog",
+      "category": "hot_dog",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:jam",
+      "name": "jam",
+      "category": "jam",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:jug",
+      "name": "jug",
+      "category": "jug",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 9,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:ketchup",
+      "name": "ketchup",
+      "category": "ketchup",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:kettle",
+      "name": "kettle",
+      "category": "kettle",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 27,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:kiwi",
+      "name": "kiwi",
+      "category": "kiwi",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:knife",
+      "name": "knife",
+      "category": "knife",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 27,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:ladle",
+      "name": "ladle",
+      "category": "ladle",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 5,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:lemon",
+      "name": "lemon",
+      "category": "lemon",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 18,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:lime",
+      "name": "lime",
+      "category": "lime",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:mango",
+      "name": "mango",
+      "category": "mango",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 15,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:milk",
+      "name": "milk",
+      "category": "milk",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 8,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:mug",
+      "name": "mug",
+      "category": "mug",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 18,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:mushroom",
+      "name": "mushroom",
+      "category": "mushroom",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:onion",
+      "name": "onion",
+      "category": "onion",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 10,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:orange",
+      "name": "orange",
+      "category": "orange",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:pan",
+      "name": "pan",
+      "category": "pan",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 23,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:peach",
+      "name": "peach",
+      "category": "peach",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:pear",
+      "name": "pear",
+      "category": "pear",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:plate",
+      "name": "plate",
+      "category": "plate",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 18,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:potato",
+      "name": "potato",
+      "category": "potato",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 19,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:rolling_pin",
+      "name": "rolling_pin",
+      "category": "rolling_pin",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:scissors",
+      "name": "scissors",
+      "category": "scissors",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 11,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:shaker",
+      "name": "shaker",
+      "category": "shaker",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:soap_dispenser",
+      "name": "soap_dispenser",
+      "category": "soap_dispenser",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:spatula",
+      "name": "spatula",
+      "category": "spatula",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 14,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:sponge",
+      "name": "sponge",
+      "category": "sponge",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 8,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:spoon",
+      "name": "spoon",
+      "category": "spoon",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:spray",
+      "name": "spray",
+      "category": "spray",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 3,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:squash",
+      "name": "squash",
+      "category": "squash",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 9,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:steak",
+      "name": "steak",
+      "category": "steak",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 11,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:sweet_potato",
+      "name": "sweet_potato",
+      "category": "sweet_potato",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 3,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:tangerine",
+      "name": "tangerine",
+      "category": "tangerine",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 7,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:teapot",
+      "name": "teapot",
+      "category": "teapot",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 11,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:tomato",
+      "name": "tomato",
+      "category": "tomato",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 8,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:tray",
+      "name": "tray",
+      "category": "tray",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 11,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:waffle",
+      "name": "waffle",
+      "category": "waffle",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 4,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:water_bottle",
+      "name": "water_bottle",
+      "category": "water_bottle",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 22,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:wine",
+      "name": "wine",
+      "category": "wine",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_objaverse:yogurt",
+      "name": "yogurt",
+      "category": "yogurt",
+      "kind": "object",
+      "source": "robocasa_objaverse",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 3,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:aluminum_foil",
+      "name": "aluminum_foil",
+      "category": "aluminum_foil",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:basket",
+      "name": "basket",
+      "category": "basket",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 21,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:blender_jug",
+      "name": "blender_jug",
+      "category": "blender_jug",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:cheese_grater",
+      "name": "cheese_grater",
+      "category": "cheese_grater",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:chicken_drumstick",
+      "name": "chicken_drumstick",
+      "category": "chicken_drumstick",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:cinnamon",
+      "name": "cinnamon",
+      "category": "cinnamon",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:colander",
+      "name": "colander",
+      "category": "colander",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:cookie_dough_ball",
+      "name": "cookie_dough_ball",
+      "category": "cookie_dough_ball",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:cream_cheese_stick",
+      "name": "cream_cheese_stick",
+      "category": "cream_cheese_stick",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:digital_scale",
+      "name": "digital_scale",
+      "category": "digital_scale",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:dish_brush",
+      "name": "dish_brush",
+      "category": "dish_brush",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:dish_rack",
+      "name": "dish_rack",
+      "category": "dish_rack",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 21,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:flour_bag",
+      "name": "flour_bag",
+      "category": "flour_bag",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:flower_vase",
+      "name": "flower_vase",
+      "category": "flower_vase",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 16,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:fruit_bowl",
+      "name": "fruit_bowl",
+      "category": "fruit_bowl",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:glass_cup",
+      "name": "glass_cup",
+      "category": "glass_cup",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:honey_bottle",
+      "name": "honey_bottle",
+      "category": "honey_bottle",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:hotdog_bun",
+      "name": "hotdog_bun",
+      "category": "hotdog_bun",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:ice_cube",
+      "name": "ice_cube",
+      "category": "ice_cube",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:ice_cube_tray",
+      "name": "ice_cube_tray",
+      "category": "ice_cube_tray",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:jar",
+      "name": "jar",
+      "category": "jar",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:juice",
+      "name": "juice",
+      "category": "juice",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:kebab_skewer",
+      "name": "kebab_skewer",
+      "category": "kebab_skewer",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:kettle",
+      "name": "kettle",
+      "category": "kettle",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 15,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:knife_block",
+      "name": "knife_block",
+      "category": "knife_block",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:lemon_wedge",
+      "name": "lemon_wedge",
+      "category": "lemon_wedge",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:lettuce",
+      "name": "lettuce",
+      "category": "lettuce",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:marshmallow",
+      "name": "marshmallow",
+      "category": "marshmallow",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:mayonnaise",
+      "name": "mayonnaise",
+      "category": "mayonnaise",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:measuring_cup",
+      "name": "measuring_cup",
+      "category": "measuring_cup",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:mug_tree",
+      "name": "mug_tree",
+      "category": "mug_tree",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 23,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:mustard",
+      "name": "mustard",
+      "category": "mustard",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:oil_and_vinegar_bottle",
+      "name": "oil_and_vinegar_bottle",
+      "category": "oil_and_vinegar_bottle",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:oven_tray",
+      "name": "oven_tray",
+      "category": "oven_tray",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pancake",
+      "name": "pancake",
+      "category": "pancake",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:paper_towel_holder",
+      "name": "paper_towel_holder",
+      "category": "paper_towel_holder",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:paprika",
+      "name": "paprika",
+      "category": "paprika",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:peeler",
+      "name": "peeler",
+      "category": "peeler",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pickle_slice",
+      "name": "pickle_slice",
+      "category": "pickle_slice",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pitcher",
+      "name": "pitcher",
+      "category": "pitcher",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pizza",
+      "name": "pizza",
+      "category": "pizza",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pizza_cutter",
+      "name": "pizza_cutter",
+      "category": "pizza_cutter",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:placemat",
+      "name": "placemat",
+      "category": "placemat",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 21,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:plant",
+      "name": "plant",
+      "category": "plant",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:pot",
+      "name": "pot",
+      "category": "pot",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 15,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:reamer",
+      "name": "reamer",
+      "category": "reamer",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:salt_and_pepper_shaker",
+      "name": "salt_and_pepper_shaker",
+      "category": "salt_and_pepper_shaker",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:sandwich_bread",
+      "name": "sandwich_bread",
+      "category": "sandwich_bread",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:saucepan",
+      "name": "saucepan",
+      "category": "saucepan",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:shrimp",
+      "name": "shrimp",
+      "category": "shrimp",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:soap_dispenser",
+      "name": "soap_dispenser",
+      "category": "soap_dispenser",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:spray",
+      "name": "spray",
+      "category": "spray",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:stool",
+      "name": "stool",
+      "category": "stool",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:strainer",
+      "name": "strainer",
+      "category": "strainer",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:straw",
+      "name": "straw",
+      "category": "straw",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:sugar_cube",
+      "name": "sugar_cube",
+      "category": "sugar_cube",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:syrup_bottle",
+      "name": "syrup_bottle",
+      "category": "syrup_bottle",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tiered_basket",
+      "name": "tiered_basket",
+      "category": "tiered_basket",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 22,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tiered_shelf",
+      "name": "tiered_shelf",
+      "category": "tiered_shelf",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 21,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tomato_slice",
+      "name": "tomato_slice",
+      "category": "tomato_slice",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tongs",
+      "name": "tongs",
+      "category": "tongs",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tray",
+      "name": "tray",
+      "category": "tray",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "instance_count": 14,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:tupperware",
+      "name": "tupperware",
+      "category": "tupperware",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:turkey_slice",
+      "name": "turkey_slice",
+      "category": "turkey_slice",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:turmeric",
+      "name": "turmeric",
+      "category": "turmeric",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:utensil_rack",
+      "name": "utensil_rack",
+      "category": "utensil_rack",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:utensil_set",
+      "name": "utensil_set",
+      "category": "utensil_set",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:whisk",
+      "name": "whisk",
+      "category": "whisk",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 6,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_lightwheel:wooden_spoon",
+      "name": "wooden_spoon",
+      "category": "wooden_spoon",
+      "kind": "object",
+      "source": "robocasa_lightwheel",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 12,
+      "spawn_method": "robocasa_group"
+    },
+    {
+      "id": "robocasa_fixture:accessories",
+      "name": "accessories",
+      "category": "accessories",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "instance_count": 2,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:blenders",
+      "name": "blenders",
+      "category": "blenders",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:cabinets",
+      "name": "cabinets",
+      "category": "cabinets",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 1,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:coffee_machines",
+      "name": "coffee_machines",
+      "category": "coffee_machines",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:counters",
+      "name": "counters",
+      "category": "counters",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 2,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:dishwashers",
+      "name": "dishwashers",
+      "category": "dishwashers",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:electric_kettles",
+      "name": "electric_kettles",
+      "category": "electric_kettles",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:fridges",
+      "name": "fridges",
+      "category": "fridges",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:handles",
+      "name": "handles",
+      "category": "handles",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 51,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:hoods",
+      "name": "hoods",
+      "category": "hoods",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:microwaves",
+      "name": "microwaves",
+      "category": "microwaves",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:ovens",
+      "name": "ovens",
+      "category": "ovens",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:sinks",
+      "name": "sinks",
+      "category": "sinks",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:stand_mixers",
+      "name": "stand_mixers",
+      "category": "stand_mixers",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 25,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:stoves",
+      "name": "stoves",
+      "category": "stoves",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 26,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:stovetops",
+      "name": "stovetops",
+      "category": "stovetops",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 24,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:toaster_ovens",
+      "name": "toaster_ovens",
+      "category": "toaster_ovens",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:toasters",
+      "name": "toasters",
+      "category": "toasters",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "robocasa_fixture:windows",
+      "name": "windows",
+      "category": "windows",
+      "kind": "fixture",
+      "source": "robocasa_fixtures",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "bedroom",
+        "open_living_kitchen"
+      ],
+      "instance_count": 50,
+      "spawn_method": "room_compiler"
+    },
+    {
+      "id": "blender:blue_ceramic_pot",
+      "name": "blue_ceramic_pot",
+      "category": "blue_ceramic_pot",
+      "kind": "object",
+      "source": "blender_custom",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "mjcf_path": "/home/li/projects/agentic-robotics/research/blender_4090_assets/blue_ceramic_pot/blue_ceramic_pot.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "blender:blue_ceramic_pot_body",
+      "name": "blue_ceramic_pot_body",
+      "category": "blue_ceramic_pot_body",
+      "kind": "object",
+      "source": "blender_custom",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "mjcf_path": "/home/li/projects/agentic-robotics/research/blender_4090_assets/blue_ceramic_pot/blue_ceramic_pot_body.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "blender:blue_ceramic_pot_lid",
+      "name": "blue_ceramic_pot_lid",
+      "category": "blue_ceramic_pot_lid",
+      "kind": "object",
+      "source": "blender_custom",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "mjcf_path": "/home/li/projects/agentic-robotics/research/blender_4090_assets/blue_ceramic_pot/blue_ceramic_pot_lid.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "blender:green_ceramic_teapot",
+      "name": "green_ceramic_teapot",
+      "category": "green_ceramic_teapot",
+      "kind": "object",
+      "source": "blender_custom",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "mjcf_path": "/home/li/projects/agentic-robotics/research/blender_4090_assets/green_ceramic_teapot/green_ceramic_teapot.xml",
+      "spawn_method": "custom_mjcf"
+    },
+    {
+      "id": "blender:green_ceramic_teapot_lid",
+      "name": "green_ceramic_teapot_lid",
+      "category": "green_ceramic_teapot_lid",
+      "kind": "object",
+      "source": "blender_custom",
+      "rooms": [
+        "kitchen",
+        "living_room",
+        "study",
+        "open_living_kitchen"
+      ],
+      "mjcf_path": "/home/li/projects/agentic-robotics/research/blender_4090_assets/green_ceramic_teapot/green_ceramic_teapot_lid.xml",
+      "spawn_method": "custom_mjcf"
+    }
+  ]
+}

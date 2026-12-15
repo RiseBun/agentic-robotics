@@ -66,7 +66,18 @@ class WorldSpec:
         into exact 3D world [x, y, surface_z] and world yaw_rad."""
         table_z = float(self.room.get("table_offset", [0.0, 0.0, 0.80])[2])
         if node.parent_id == "table":
+            if node.surface_name != "table_top":
+                raise ValueError("Use table_top on table")
             return [float(node.local_xy[0]), float(node.local_xy[1]), table_z], float(node.yaw_rad)
+
+        if node.surface_name == "rim":
+            body = next((o for o in self.objects if o["id"] == node.parent_id), None)
+            parent = next((p for p in self.placements if p.object_id == node.parent_id), None)
+            if not body or not parent or parent.surface_name == "rim" or node.local_xy != [0, 0]:
+                raise ValueError("Lids require a non-nested body and zero local offset")
+            pos, yaw = self.resolve_world_pose(parent)
+            pos[2] += body["bounds"][1][2] - body["bounds"][0][2] + 0.003
+            return pos, yaw + node.yaw_rad
 
         # Find parent fixture
         parent = next((f for f in self.fixtures if f["id"] == node.parent_id), None)
