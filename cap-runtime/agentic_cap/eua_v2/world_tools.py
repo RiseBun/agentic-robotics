@@ -10,6 +10,10 @@ Gives Qwen 27B VLM the exact same closed-loop Agent-Tool-Feedback capabilities t
 """
 from __future__ import annotations
 
+import re
+import tempfile
+from functools import wraps
+from inspect import signature
 import base64
 import copy
 import io
@@ -24,7 +28,7 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw
 
-from ..scene_factory.asset_catalog import load_catalog
+from ..scene_factory.hybrid_catalog import HybridAssetEngine
 from ..scene_factory.asset_validator import validate_asset_spec
 from ..scene_factory.mimic_generator import _top_down_rot, solve_panda_ik
 from ..scene_factory.physics_gate import settle
@@ -41,8 +45,10 @@ from ..scene_factory.procedural_assets import (
 from ..scene_factory.world_spec import PlacementNode, SupportSurface, TaskSpec, WorldSpec
 from ..video2sim_env import make_video2sim_adapter
 from .skill_memory import SkillMemoryBank
+from .spatial_solver import SpatialConstraint, solve_spatial_constraints
 
-DEFAULT_ASSETS_ROOT = Path("/home/li/projects/agentic-robotics/third_party/libero-pro/libero/libero/assets")
+REPO = Path(__file__).resolve().parents[3]
+DEFAULT_ASSETS_ROOT = REPO / "third_party/libero-pro/libero/libero/assets"
 
 EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -73,7 +79,7 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "fixture_type": {"type": "string", "enum": ["shelf", "drawer_cabinet", "partition_wall"]},
+                    "fixture_type": {"type": "string", "description": "Procedural (shelf, drawer_cabinet, partition_wall) OR any real catalog appliance/fixture (microwave, short_fridge, flat_stove, wooden_cabinet, white_cabinet, desk_caddy, wine_rack, wooden_two_layer_shelf, bowl_drainer, etc.)"},
                     "fixture_id": {"type": "string"},
                     "x": {"type": "number", "description": "World X in meters (table range [-0.28, 0.28])"},
                     "y": {"type": "number", "description": "World Y in meters (table range [-0.30, 0.30])"},
@@ -240,7 +246,7 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "compose_blender_asset",
-            "description": "Compose a custom 3D vessel (pot, teapot, cup, vase) via remote RTX 4090 Blender 4.2 Headless (revolved profile + optional handle/spout/lid), automatically compiled with segmented hollow convex collision walls, handle/knob collisions, and 6-pillar functional MuJoCo probes, then placed on a SupportSurface.",
+            "description": "Compose a custom 3D vessel (pot, teapot, cup, vase) via remote Matpool Blender (bpy) (revolved profile + optional handle/spout/lid), automatically compiled with segmented hollow convex collision walls, handle/knob collisions, and 6-pillar functional MuJoCo probes, then placed on a SupportSurface.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -264,6 +270,53 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_assets",
+            "description": "Search the 81+ unified digital asset registry (graspables, supports, containers, articulated appliances & furniture, procedural) by keyword or role.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword(s) e.g. 'microwave stove frypan', 'book desk mug', 'wine bottle'"},
+                    "role": {"type": "string", "description": "Optional filter: graspable | support | container | fixture"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_relation",
+            "description": "Declare a semantic spatial constraint between objects/fixtures (solved jointly by solve_layout): left_of, right_of, in_front_of, behind, between, clearance_from, reachable_by.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "object_id": {"type": "string"},
+                    "relation": {"type": "string", "enum": ["left_of", "right_of", "in_front_of", "behind", "between", "clearance_from", "reachable_by"]},
+                    "anchor_id": {"type": "string", "description": "Reference object/fixture ID, or 'panda' for reachable_by"},
+                    "distance_m": {"type": "number"},
+                    "min_clearance_m": {"type": "number", "default": 0.045},
+                    "anchor_b_id": {"type": "string", "description": "Second anchor for 'between' relation"},
+                },
+                "required": ["object_id", "relation", "anchor_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "solve_layout",
+            "description": "Run the deterministic multi-constraint spatial solver to compute exact collision-free, reachable XY coordinates satisfying all declared set_relation constraints.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "global_min_clearance_m": {"type": "number", "default": 0.035},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_skill_memory",
             "description": "Save the verified world design and lessons learned into persistent SkillMemoryBank (call ONLY after verify_physics passes).",
             "parameters": {
@@ -281,6 +334,72 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+DIRECTIONS = {"left_of": (-1, 0), "right_of": (1, 0), "front_of": (0, -1), "behind": (0, 1)}
+EUA_TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "place_relative",
+        "description": "Move an object on the same surface once, relative to an anchor. World +X right, +Y behind. Distance in metres between centers. Reject conflicts without changing the scene.",
+        "parameters": {"type": "object", "properties": {
+            "object_id": {"type": "string"}, "anchor_id": {"type": "string"},
+            "relation": {"type": "string", "enum": list(DIRECTIONS)},
+            "distance_m": {"type": "number", "exclusiveMinimum": 0},
+            "clearance_m": {"type": "number", "minimum": 0}},
+            "required": ["object_id", "anchor_id", "relation", "distance_m"]},
+    },
+})
+
+
+EUA_TOOL_SCHEMAS.append({
+    "type": "function",
+    "function": {
+        "name": "repair_placement",
+        "description": "Resolve overlap for one tabletop object. Searches a central 1 cm grid using footprint clearance. Recheck physics and both IK endpoints afterwards.",
+        "parameters": {"type": "object", "properties": {
+            "object_id": {"type": "string"},
+            "clearance_m": {"type": "number", "minimum": 0, "maximum": 0.2}},
+            "required": ["object_id"]},
+    },
+})
+
+
+def scene_edit(fn):
+    """Commit only successful edits. Generated files remain immutable across checkpoints."""
+    @wraps(fn)
+    def edit(self, *args, **kwargs):
+        params = signature(fn).bind(self, *args, **kwargs).arguments
+        snapshot = copy.deepcopy((self.world, self.asset_specs))
+        base = self.assets_dir
+        committed = False
+        try:
+            if fn.__name__ in ("tool_add_asset", "tool_add_fixture", "tool_compose_blender_asset"):
+                fixture = "fixture_id" in params
+                key = params["fixture_id" if fixture else "object_id"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key == "table":
+                    raise ValueError("Invalid or reserved asset ID")
+                if any(o["id"] == key for o in (self.world.objects if fixture else self.world.fixtures)):
+                    raise ValueError("ID already used by another entity type")
+                if not fixture and any(p.parent_id == key for p in self.world.placements):
+                    raise ValueError("Move dependent objects before replacing their parent")
+                self.asset_specs.pop(key, None)
+                if params.get("asset_type") not in self.catalog:
+                    self.assets_dir = Path(tempfile.mkdtemp(dir=base, prefix="edit_"))
+            result = fn(self, *args, **kwargs)
+            if result.get("ok"):
+                self.world.to_scene_factory_spec()
+                self.revision += 1
+                self.last_physics_ok = False
+                self.last_reachability.clear()
+                committed = True
+                self._push_live_viser()
+            return result
+        finally:
+            self.assets_dir = base
+            if not committed:
+                self.world, self.asset_specs = snapshot
+    return edit
+
+
 class EUAWorldToolbox:
     """Stateful incremental world-editing & verification environment for EUA 2.0."""
 
@@ -290,7 +409,7 @@ class EUAWorldToolbox:
         *,
         world_id: str = "eua_v2_world",
         seed: int = 1,
-        memory_path: str | Path = "/home/li/projects/agentic-robotics/research/eua_v2_skill_memory.json",
+        memory_path: str | Path = REPO / "research/eua_v2_skill_memory.json",
         assets_root: str | Path = DEFAULT_ASSETS_ROOT,
         live_viser_sync_url: str | None = "http://127.0.0.1:8090/api/sync_spec",
     ):
@@ -298,27 +417,113 @@ class EUAWorldToolbox:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.assets_dir = self.work_dir / "proc_assets"
         self.assets_dir.mkdir(exist_ok=True)
-        self.catalog = load_catalog(Path(assets_root))
+        self.engine = HybridAssetEngine(assets_root, self.assets_dir)
+        kitchen = REPO / "third_party/nvidia-kitchen"
+        self.catalog_errors = {}
+        for path in sorted(kitchen.glob("*/*/model.xml")):
+            try:
+                self.engine.load_nvidia_kitchen_prop(kitchen, path.parent.name)
+            except (ValueError, OSError) as exc:
+                self.catalog_errors[path.parent.name] = str(exc)
+        self.catalog = self.engine.catalog
+        self.revision = 0
         self.memory = SkillMemoryBank(memory_path)
         self.live_viser_sync_url = live_viser_sync_url
 
         self.world = WorldSpec(world_id=world_id, seed=seed)
         self.asset_specs: dict[str, Any] = {}
-        self.checkpoints: dict[str, WorldSpec] = {}
+        self.checkpoints: dict[str, tuple[WorldSpec, dict]] = {}
         self.step_count = 0
         self.last_physics_ok = False
         self.last_reachability: dict[str, dict[str, Any]] = {}
         self.rendered_images: list[str] = []
+        self.spatial_constraints: list[SpatialConstraint] = []
+
+    def acceptance(self):
+        task = self.world.task
+        missing = []
+        if not self.last_physics_ok:
+            missing.append("verify_physics")
+        if not task:
+            missing.append("define_task")
+        else:
+            for key in (task.target_id, task.destination_id):
+                if not self.last_reachability.get(key, {}).get("reachable"):
+                    missing.append(f"check_reachability:{key}")
+        return {"ok": not missing, "revision": self.revision, "missing": missing}
+
+    def tool_place_relative(self, object_id: str, anchor_id: str, relation: str,
+                            distance_m: float, clearance_m: float = 0.0):
+        nodes = {p.object_id: p for p in self.world.placements}
+        if object_id == anchor_id or relation not in DIRECTIONS:
+            raise ValueError("Choose different objects and a supported direction")
+        if not (0 < distance_m < math.inf and 0 <= clearance_m < math.inf):
+            raise ValueError("Invalid distance or clearance")
+        node, anchor = nodes[object_id], nodes[anchor_id]
+        surface = (node.parent_id, node.surface_name)
+        if surface != (anchor.parent_id, anchor.surface_name):
+            raise ValueError("Objects must share one support surface")
+        _, yaw = self.world.resolve_world_pose(node)
+        angle = yaw - node.yaw_rad
+        dx, dy = DIRECTIONS[relation]
+        c, s = math.cos(angle), math.sin(angle)
+        x = anchor.local_xy[0] + distance_m * (c*dx + s*dy)
+        y = anchor.local_xy[1] + distance_m * (c*dy - s*dx)
+        conflict = self._placement_conflict(node, x, y, clearance_m)
+        return conflict or self.tool_move_object(object_id, x, y)
+
+    def tool_repair_placement(self, object_id: str, clearance_m: float = 0.005):
+        """Nearest feasible tabletop grid point within the central Panda workspace."""
+        node = next((p for p in self.world.placements if p.object_id == object_id), None)
+        if not node or node.parent_id != "table" or not 0 <= clearance_m <= 0.20:
+            raise ValueError("Need a tabletop object and clearance between 0 and 0.20 m")
+        grid = [(i / 100, j / 100) for i in range(-12, 13) for j in range(-18, 19)]
+        for x, y in sorted(grid, key=lambda xy: math.dist(xy, node.local_xy)):
+            if not self._placement_conflict(node, x, y, clearance_m):
+                return self.tool_move_object(object_id, x, y)
+        return {"ok": False, "error": "No candidate in central workspace. Move blockers."}
+
+    def _placement_conflict(self, node, x, y, clearance_m):
+        object_id = node.object_id
+        surface = (node.parent_id, node.surface_name)
+        nodes = {p.object_id: p for p in self.world.placements}
+        radius = {o["id"]: float(o["radius"]) for o in self.world.objects}
+        r = radius[object_id]
+        if node.surface_name == "rim":
+            return {"ok": False, "error": "Move the lid onto a planar surface first"}
+        if node.parent_id == "table":
+            w, h = self.world.room["table_full_size"][:2]
+            lo, hi = [-w/2, -h/2], [w/2, h/2]
+        else:
+            lo, hi = next(t.bounds_xy for t in self.world.surfaces if (t.parent_id, t.name) == surface)
+        if any(v-r < lo[i] or v+r > hi[i] for i, v in enumerate((x, y))):
+            return {"ok": False, "error": "Outside support bounds"}
+        for key, other in nodes.items():
+            if key == object_id or surface != (other.parent_id, other.surface_name):
+                continue
+            required = r + radius[key] + clearance_m
+            if math.dist([x, y], other.local_xy) + 1e-8 < required:
+                return {"ok": False, "conflict": key, "min_center_distance_m": round(required, 6)}
+        if node.parent_id == "table":
+            for f in self.world.fixtures:
+                fx, fy = f["world_xy"]
+                theta = f.get("yaw_rad", 0)
+                u, v = math.cos(theta), math.sin(theta)
+                local = [(x-fx)*u + (y-fy)*v, (y-fy)*u - (x-fx)*v]
+                lo, hi = f["bounds"]
+                if math.dist(local, [min(max(t, lo[i]), hi[i]) for i,t in enumerate(local)]) < r + clearance_m:
+                    return {"ok": False, "conflict": f["id"], "error": "Fixture footprint"}
+        return None
 
     def _compile_spec_file(self, tag: str = "live") -> Path:
         spec = self.world.to_scene_factory_spec()
-        if not spec.get("goal") and len(spec.get("objects", [])) >= 2:
+        if not spec.get("goal") and tag != "final" and len(spec.get("objects", [])) >= 2:
             spec["goal"] = {
                 "relation": "on",
                 "target_id": spec["objects"][0]["id"],
                 "destination_id": spec["objects"][1]["id"],
             }
-        elif not spec.get("goal") and len(spec.get("objects", [])) == 1:
+        elif not spec.get("goal") and tag != "final" and len(spec.get("objects", [])) == 1:
             spec["goal"] = {
                 "relation": "on",
                 "target_id": spec["objects"][0]["id"],
@@ -368,10 +573,12 @@ class EUAWorldToolbox:
         return {
             "ok": True,
             "catalog": by_role,
+            "unavailable": self.catalog_errors,
             "procedural": ["procedural_mug", "procedural_bowl", "procedural_can", "procedural_box", "procedural_tray"],
             "fixtures": ["shelf", "drawer_cabinet", "partition_wall"],
         }
 
+    @scene_edit
     def tool_add_fixture(
         self,
         fixture_type: str,
@@ -423,8 +630,30 @@ class EUAWorldToolbox:
                 height=float(height or 0.11),
             )
             surfs = []
+        elif fixture_type in self.catalog:
+            entry = dict(self.catalog[fixture_type])
+            lo, hi = entry["bounds"]
+            entry["id"] = fixture_id
+            entry["world_xy"] = [round(float(x), 4), round(float(y), 4)]
+            entry["yaw_rad"] = round(math.radians(float(yaw_deg)), 5)
+            entry["spawn_z_offset"] = round(0.001 - float(lo[2]), 5)
+            entry["role"] = "fixture"
+            top_z = round(float(hi[2] - lo[2]), 4)
+            w_f = float(hi[0] - lo[0])
+            d_f = float(hi[1] - lo[1])
+            surfs = [SupportSurface("top_surface", fixture_id, top_z, [[-w_f * 0.4, -d_f * 0.4], [w_f * 0.4, d_f * 0.4]])]
+            self.world.fixtures.append(entry)
+            self.world.surfaces.extend(surfs)
+            return {
+                "ok": True,
+                "fixture_id": fixture_id,
+                "fixture_type": fixture_type,
+                "source": "catalog_articulated",
+                "world_xy": entry["world_xy"],
+                "registered_surfaces": [s.name for s in surfs],
+            }
         else:
-            return {"ok": False, "error": f"Unsupported fixture_type: {fixture_type}"}
+            return {"ok": False, "error": f"Unsupported fixture_type: {fixture_type}. Call search_assets(query, role='fixture')."}
 
         self.asset_specs[fixture_id] = spec
         fdict = spec.to_catalog_entry()
@@ -434,8 +663,6 @@ class EUAWorldToolbox:
         fdict["spawn_z_offset"] = round(0.001 - float(spec.bounds[0][2]), 5)
         self.world.fixtures.append(fdict)
         self.world.surfaces.extend(surfs)
-        self.last_physics_ok = False
-        self._push_live_viser()
         return {
             "ok": True,
             "fixture_id": fixture_id,
@@ -443,6 +670,7 @@ class EUAWorldToolbox:
             "registered_surfaces": [s.name for s in surfs],
         }
 
+    @scene_edit
     def tool_add_asset(
         self,
         asset_type: str,
@@ -502,8 +730,6 @@ class EUAWorldToolbox:
         wxyz, _ = self.world.resolve_world_pose(pnode)
         self.world.objects.append(entry)
         self.world.placements.append(pnode)
-        self.last_physics_ok = False
-        self._push_live_viser()
         return {
             "ok": True,
             "object_id": object_id,
@@ -513,6 +739,7 @@ class EUAWorldToolbox:
             "height_mm": round(float(entry["height_m"]) * 1000.0, 1),
         }
 
+    @scene_edit
     def tool_move_object(
         self,
         object_id: str,
@@ -527,8 +754,6 @@ class EUAWorldToolbox:
                 f["world_xy"] = [round(float(local_x), 4), round(float(local_y), 4)]
                 if yaw_deg is not None:
                     f["yaw_rad"] = round(math.radians(float(yaw_deg)), 5)
-                self.last_physics_ok = False
-                self._push_live_viser()
                 return {"ok": True, "moved_fixture": object_id, "world_xy": f["world_xy"]}
 
         pnode = next((p for p in self.world.placements if p.object_id == object_id), None)
@@ -538,15 +763,21 @@ class EUAWorldToolbox:
             pnode.parent_id = parent_id
         if surface_name is not None:
             pnode.surface_name = surface_name
+        pnode.relation = "inside" if pnode.surface_name == "drawer_interior" else "on"
         pnode.local_xy = [float(local_x), float(local_y)]
         if yaw_deg is not None:
             pnode.yaw_rad = math.radians(float(yaw_deg))
         wxyz, _ = self.world.resolve_world_pose(pnode)
-        self.last_physics_ok = False
-        self._push_live_viser()
         return {"ok": True, "moved_object": object_id, "parent_id": pnode.parent_id, "surface_name": pnode.surface_name, "resolved_world_surface_xyz": wxyz}
 
+    @scene_edit
     def tool_remove_object(self, object_id: str) -> dict[str, Any]:
+        if any(p.parent_id == object_id for p in self.world.placements):
+            return {"ok": False, "error": "Move dependent objects first"}
+        self.asset_specs.pop(object_id, None)
+        task = self.world.task
+        if task and object_id in (task.target_id, task.destination_id):
+            self.world.task = None
         n0 = len(self.world.objects) + len(self.world.fixtures)
         self.world.objects = [o for o in self.world.objects if o["id"] != object_id]
         self.world.placements = [p for p in self.world.placements if p.object_id != object_id]
@@ -555,16 +786,19 @@ class EUAWorldToolbox:
         n1 = len(self.world.objects) + len(self.world.fixtures)
         if n1 == n0:
             return {"ok": False, "error": f"'{object_id}' not found"}
-        self.last_physics_ok = False
-        self._push_live_viser()
         return {"ok": True, "removed": object_id}
 
+    @scene_edit
     def tool_define_task(self, target_id: str, relation: str, destination_id: str, language: str) -> dict[str, Any]:
         ids = {o["id"] for o in self.world.objects} | {f["id"] for f in self.world.fixtures}
         if target_id not in ids:
             return {"ok": False, "error": f"target_id '{target_id}' not in world"}
         if destination_id not in ids:
             return {"ok": False, "error": f"destination_id '{destination_id}' not in world"}
+        if target_id == destination_id:
+            return {"ok": False, "error": "Choose two distinct endpoints"}
+        if not language.strip() or relation not in {"on", "inside", "inside_drawer", "on_shelf"}:
+            return {"ok": False, "error": "Define a nonempty task and a supported relation"}
         self.world.task = TaskSpec(language=language, target_id=target_id, destination_id=destination_id, relation=relation)
         return {"ok": True, "task": asdict(self.world.task)}
 
@@ -634,9 +868,20 @@ class EUAWorldToolbox:
         if not self.world.objects:
             return {"ok": False, "error": "Add at least one object before calling observe_world."}
         sp = self._compile_spec_file(f"obs_{self.step_count}")
+        diagnostic = None
         ad = make_video2sim_adapter(sp, camera_width=320, camera_height=320, horizon=50)
         try:
-            obs = ad.reset("scene_factory:0", seed=self.world.seed)
+            try:
+                obs = ad.reset("scene_factory:0", seed=self.world.seed)
+            except ValueError as exc:
+                if "settling checks" not in str(exc):
+                    raise
+                self.last_physics_ok = False
+                diagnostic = str(exc)
+                ad.close()
+                ad = make_video2sim_adapter(sp, camera_width=320, camera_height=320,
+                                            horizon=50, preview_only=True)
+                obs = ad.reset("scene_factory:0", seed=self.world.seed)
             ov = Image.fromarray(obs.cameras["agentview"].rgb)
             wr = Image.fromarray(obs.cameras["robot0_eye_in_hand"].rgb)
             panel = Image.new("RGB", (640, 344), (20, 22, 28))
@@ -646,6 +891,9 @@ class EUAWorldToolbox:
             dr.text((8, 5), f"Step {self.step_count} | Front-Iso (agentview)", fill=(240, 240, 240))
             dr.text((328, 5), "Overhead / Wrist View", fill=(240, 240, 240))
             img_path = self.work_dir / f"eua_obs_step_{self.step_count:02d}.png"
+            if diagnostic:
+                dr.rectangle((0, 0, 639, 23), fill=(155, 38, 24))
+                dr.text((8, 5), "UNSETTLED PREVIEW | repair collisions before verification", fill="white")
             panel.save(img_path)
             self.rendered_images.append(str(img_path))
             buf = io.BytesIO()
@@ -653,7 +901,7 @@ class EUAWorldToolbox:
             b64 = base64.b64encode(buf.getvalue()).decode("ascii")
             return {
                 "ok": True,
-                "note": note,
+                "note": note, "preview_only": diagnostic is not None, "physics_error": diagnostic,
                 "image_path": str(img_path),
                 "views": ["agentview_front_iso", "wrist_overhead"],
                 "_image_b64": b64,
@@ -662,6 +910,7 @@ class EUAWorldToolbox:
             ad.close()
 
     def tool_verify_physics(self) -> dict[str, Any]:
+        self.last_physics_ok = False
         if not self.world.objects:
             return {"ok": False, "error": "No objects in world to verify."}
         asset_errors: list[str] = []
@@ -688,6 +937,7 @@ class EUAWorldToolbox:
             ad.close()
 
     def tool_check_reachability(self, object_id: str) -> dict[str, Any]:
+        self.last_reachability.pop(object_id, None)
         if not any(o["id"] == object_id for o in self.world.objects):
             return {"ok": False, "error": f"Object '{object_id}' not found"}
         sp = self._compile_spec_file(f"reach_{self.step_count}")
@@ -731,18 +981,18 @@ class EUAWorldToolbox:
             ad.close()
 
     def tool_checkpoint(self, label: str) -> dict[str, Any]:
-        self.checkpoints[label] = copy.deepcopy(self.world)
+        self.checkpoints[label] = copy.deepcopy((self.world, self.asset_specs))
         return {"ok": True, "checkpoint_saved": label, "total_checkpoints": len(self.checkpoints)}
 
+    @scene_edit
     def tool_rollback(self, label: str) -> dict[str, Any]:
         if label not in self.checkpoints:
             return {"ok": False, "error": f"Unknown checkpoint '{label}'. Available: {list(self.checkpoints.keys())}"}
-        self.world = copy.deepcopy(self.checkpoints[label])
-        self.last_physics_ok = False
-        self._push_live_viser()
+        self.world, self.asset_specs = copy.deepcopy(self.checkpoints[label])
         return {"ok": True, "rolled_back_to": label}
 
 
+    @scene_edit
     def tool_compose_blender_asset(
         self,
         object_id: str,
@@ -758,7 +1008,7 @@ class EUAWorldToolbox:
         spout: dict[str, Any] | None = None,
         lid: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        from ..scene_factory.blender_bridge import build_asset_remote_4090
+        from ..scene_factory.blender_bridge import build_asset_remote_matpool
 
         recipe: dict[str, Any] = {
             "name": object_id,
@@ -775,7 +1025,7 @@ class EUAWorldToolbox:
         if lid:
             recipe["lid"] = lid
 
-        specs = build_asset_remote_4090(recipe, self.assets_dir / "blender_4090")
+        specs = build_asset_remote_matpool(recipe, self.assets_dir / "blender_matpool")
         body_spec = specs[0]
         val_res = validate_asset_spec(body_spec)
         self.asset_specs[object_id] = body_spec
@@ -791,15 +1041,93 @@ class EUAWorldToolbox:
         wxyz, _ = self.world.resolve_world_pose(pnode)
         self.world.objects.append(entry)
         self.world.placements.append(pnode)
-        self.last_physics_ok = False
-        self._push_live_viser()
+        if lid:
+            if len(specs) != 2:
+                raise ValueError("Missing requested lid")
+            part = specs[1]
+            if any(o["id"] == part.id for o in self.world.objects + self.world.fixtures):
+                raise ValueError("Lid ID already in use")
+            check = validate_asset_spec(part)
+            if not check["valid"]:
+                return {"ok": False, "errors": check["errors"]}
+            self.asset_specs[part.id] = part
+            child = part.to_catalog_entry()
+            child["diameter_m"] = 2 * part.radius
+            child["height_m"] = part.bounds[1][2] - part.bounds[0][2]
+            self.world.objects.append(child)
+            self.world.placements.append(PlacementNode(object_id=part.id, parent_id=object_id,
+                                                       surface_name="rim"))
         return {
+            "parts": [a.id for a in specs],
             "ok": bool(val_res["valid"]),
             "object_id": object_id,
             "resolved_world_surface_xyz": wxyz,
             "functional_probes": val_res["checks"].get("functional_probes"),
             "errors": val_res["errors"],
         }
+
+
+    def tool_search_assets(self, query: str, role: str | None = None) -> dict[str, Any]:
+        import re
+        toks = set(re.findall(r"[a-z0-9_]+", query.lower()))
+        hits = []
+        for k, v in self.catalog.items():
+            if role and v.get("role") != role:
+                continue
+            blob = f"{k} {v.get('visual_name', '')} {v.get('category', '')} {v.get('role', '')}".lower()
+            score = sum(2 for t in toks if t in blob) + (1 if not toks else 0)
+            if score > 0:
+                lo, hi = v["bounds"]
+                hits.append((score, {
+                    "asset_type": k,
+                    "role": v.get("role"),
+                    "visual_name": v.get("visual_name"),
+                    "dims_mm": [round((hi[i] - lo[i]) * 1000.0, 1) for i in range(3)],
+                }))
+        hits.sort(key=lambda x: (-x[0], x[1]["asset_type"]))
+        return {"ok": True, "total_catalog_assets": len(self.catalog), "matches": [h[1] for h in hits[:15]]}
+
+    def tool_set_relation(
+        self,
+        object_id: str,
+        relation: str,
+        anchor_id: str,
+        distance_m: float | None = None,
+        min_clearance_m: float = 0.045,
+        anchor_b_id: str | None = None,
+    ) -> dict[str, Any]:
+        c = SpatialConstraint(
+            object_id=object_id,
+            relation=relation,
+            anchor_id=anchor_id,
+            distance_m=distance_m,
+            min_clearance_m=float(min_clearance_m),
+            anchor_b_id=anchor_b_id,
+        )
+        self.spatial_constraints.append(c)
+        return {"ok": True, "constraint_count": len(self.spatial_constraints), "added": f"{object_id} {relation} {anchor_id}"}
+
+    @scene_edit
+    def tool_solve_layout(self, global_min_clearance_m: float = 0.035) -> dict[str, Any]:
+        positions: dict[str, list[float]] = {}
+        radii: dict[str, float] = {}
+        fixed_ids: set[str] = set()
+        for f in self.world.fixtures:
+            positions[f["id"]] = list(f["world_xy"])
+            radii[f["id"]] = float(f["radius"])
+            fixed_ids.add(f["id"])
+        for o in self.world.objects:
+            pnode = next((p for p in self.world.placements if p.object_id == o["id"]), None)
+            if pnode and pnode.parent_id == "table":
+                positions[o["id"]] = list(pnode.local_xy)
+                radii[o["id"]] = float(o["radius"])
+        solved, info = solve_spatial_constraints(
+            positions, radii, fixed_ids, self.spatial_constraints, global_min_clearance_m=float(global_min_clearance_m)
+        )
+        for pnode in self.world.placements:
+            if pnode.parent_id == "table" and pnode.object_id in solved:
+                pnode.local_xy = solved[pnode.object_id]
+        return {"ok": bool(info["ok"]), "solver": info, "solved_xy": {k: v for k, v in solved.items() if k not in fixed_ids}}
 
     def tool_save_skill_memory(
         self,
@@ -808,8 +1136,8 @@ class EUAWorldToolbox:
         lessons: list[str],
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        if not self.last_physics_ok:
-            return {"ok": False, "error": "Refused: run verify_physics() and pass BEFORE saving to skill memory."}
+        if not self.acceptance()["ok"]:
+            return {"error": "Incomplete scene checks", **self.acceptance()}
         entry = self.memory.save(
             name=name,
             description=description,

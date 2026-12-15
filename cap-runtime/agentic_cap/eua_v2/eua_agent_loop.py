@@ -7,6 +7,7 @@ to environment construction using Thor's local Qwen/Qwen3.8-27B-FP8 VLM (native 
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
@@ -18,6 +19,8 @@ SYSTEM_PROMPT = """You are EUA 2.0 (Environment-Use Agent), an autonomous 3D phy
 
 You operate in an iterative Observe -> Reason -> Edit -> Verify -> Repair loop (just like a human engineer using Blender + MuJoCo), NOT one-shot generation.
 
+Use place_relative for precise spatial edits (world XY). An unsettled preview is diagnostic only.
+Edits invalidate physics and IK. Explicitly define the task before validating. Verify both endpoints after the final edit.
 Mandatory Workflow:
 1. First call `search_skill_memory` to recall verified workspace envelopes and past layouts, and `list_available_assets` if needed.
 2. Build the 3D environment incrementally using `add_fixture` (shelves, drawer cabinets, partitions) and `add_asset` (catalog or procedural objects placed on table_top, level_1, level_2, drawer_interior, cabinet_top), and call `define_task`.
@@ -37,21 +40,29 @@ def _call_vllm(
     *,
     vllm_url: str = "http://127.0.0.1:8000/v1/chat/completions",
     model: str = "Qwen/Qwen3.8-27B-FP8",
+    api_key: str | None = None,
     temperature: float = 0.2,
     max_tokens: int = 2048,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "tools": EUA_TOOL_SCHEMAS,
         "tool_choice": "auto",
-        "temperature": temperature,
-        "max_tokens": max_tokens,
     }
+    if model.startswith("gpt-"):
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["temperature"] = temperature
+        payload["max_tokens"] = max_tokens
+    headers = {"Content-Type": "application/json"}
+    token = api_key or (os.environ.get("EUA_API_KEY") if "127.0.0.1" not in vllm_url else None)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         vllm_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=120) as resp:
@@ -67,6 +78,7 @@ def run_eua_v2_loop(
     max_turns: int = 18,
     vllm_url: str = "http://127.0.0.1:8000/v1/chat/completions",
     model: str = "Qwen/Qwen3.8-27B-FP8",
+    api_key: str | None = None,
     live_viser_sync_url: str | None = "http://127.0.0.1:8090/api/sync_spec",
     log_callback=None,
 ) -> dict[str, Any]:
@@ -92,7 +104,7 @@ def run_eua_v2_loop(
             print(msg, flush=True)
 
     for turn in range(1, max_turns + 1):
-        resp = _call_vllm(messages, vllm_url=vllm_url, model=model)
+        resp = _call_vllm(messages, vllm_url=vllm_url, model=model, api_key=api_key)
         choice = resp["choices"][0]["message"]
         content = choice.get("content") or ""
         tool_calls = choice.get("tool_calls") or []
@@ -104,11 +116,11 @@ def run_eua_v2_loop(
         if not tool_calls:
             final_text = content.strip()
             # Gate: if EUA tries to stop before passing verify_physics, nudge it to verify!
-            if not tb.last_physics_ok and turn < max_turns - 1:
+            if not tb.acceptance()["ok"] and turn < max_turns:
                 _emit(f"[EUA2 T{turn:02d} GATE] Not yet physically verified — nudging EUA to verify_physics & check_reachability.")
                 messages.append({
                     "role": "user",
-                    "content": "You have not passed verify_physics() yet. Please call verify_physics(), check_reachability() on the task objects, observe_world(), repair any issues, and save_skill_memory() before concluding.",
+                    "content": "Current outstanding requirements: " + str(tb.acceptance()["missing"]) + ". Please call verify_physics(), check_reachability() on the task objects, observe_world(), repair any issues, and save_skill_memory() before concluding.",
                 })
                 continue
             break
@@ -152,7 +164,8 @@ def run_eua_v2_loop(
     final_spec_path = tb._compile_spec_file("final")
     tb._push_live_viser()
     summary = {
-        "ok": bool(tb.last_physics_ok),
+        "ok": tb.acceptance()["ok"],
+        "acceptance": tb.acceptance(),
         "world_id": world_id,
         "turns": len({t["turn"] for t in trace}),
         "tool_calls": len(trace),
