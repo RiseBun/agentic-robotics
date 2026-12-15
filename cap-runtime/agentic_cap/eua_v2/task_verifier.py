@@ -148,7 +148,7 @@ def set_live_lighting(
     }
 
 
-def evaluate_task_spec(env: Any, task_spec: Dict[str, Any]) -> Dict[str, Any]:
+def evaluate_task_spec(env: Any, task_spec: Dict[str, Any], custom_furniture: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Deterministically evaluate a declarative TaskSpec (1 or more goal predicates) on any live room."""
     goals = task_spec.get("goals") or []
     results: List[Dict[str, Any]] = []
@@ -160,12 +160,25 @@ def evaluate_task_spec(env: Any, task_spec: Dict[str, Any]) -> Dict[str, Any]:
             cname = str(g.get("container") or g.get("target") or g.get("fixture") or "")
             opos = _resolve_obj_pos(env, oid)
             fname, fx = _resolve_fixture(env, cname)
-            if opos is None or fx is None:
+            cfx = None
+            if fx is None and custom_furniture:
+                ql = cname.lower()
+                for ck, cv in custom_furniture.items():
+                    if ql == ck.lower() or ql in ck.lower() or ql in str(cv.get("type", "")).lower():
+                        fname, cfx = ck, cv
+                        break
+            if opos is None or (fx is None and cfx is None):
                 results.append({"goal": g, "passed": False, "detail": f"missing object={oid} or fixture={cname}"})
                 continue
-            fpos = np.asarray(fx.pos, dtype=np.float64)
-            fsize = np.asarray(fx.size, dtype=np.float64)
-            rot = float(getattr(fx, "rot", 0.0))
+            if fx is not None:
+                fpos = np.asarray(fx.pos, dtype=np.float64)
+                fsize = np.asarray(fx.size, dtype=np.float64)
+                rot = float(getattr(fx, "rot", 0.0))
+            else:
+                # Custom non-kitchen furniture: pos is at floor z=0, size is [W, D, H]
+                fsize = np.asarray(cfx["size"], dtype=np.float64)
+                fpos = np.array([cfx["pos"][0], cfx["pos"][1], fsize[2] * 0.5], dtype=np.float64)
+                rot = math.radians(float(cfx.get("yaw_deg", 0.0)))
             if abs(math.sin(rot)) > 0.7:
                 hx, hy = fsize[1] / 2.0, fsize[0] / 2.0
             else:

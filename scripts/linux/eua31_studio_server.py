@@ -50,6 +50,8 @@ from agentic_cap.eua_v2.robocasa_bridge import (
     rc_set_lighting,
     rc_define_task,
     rc_check_task,
+    rc_search_assets,
+    rc_add_furniture,
 )
 
 STUDIO_WORK_ROOT = REPO_ROOT / "research" / "eua31_studio_sessions"
@@ -360,6 +362,22 @@ STUDIO_TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "rc_search_assets",
+            "description": "Search the unified 231-entry EUA 3D asset catalog across 12 parametric non-kitchen furniture types, 45 real 3D-scanned Google Scanned Objects (books, speakers, clocks, keyboards, mice, headsets, vases, organizers, toys), 150 RoboCasa categories, and Blender custom assets.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "room_type": {"type": "string"}, "source": {"type": "string"}, "kind": {"type": "string"}, "limit": {"type": "integer"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rc_add_furniture",
+            "description": "Hot-insert a parametric PBR furniture piece (sofa, coffee_table, bookshelf, tv_console, study_desk, dining_table, chair, floor_lamp, rug, bed, nightstand, potted_plant) into the active live room.",
+            "parameters": {"type": "object", "properties": {"furniture_type": {"type": "string"}, "name": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "yaw_deg": {"type": "number"}, "wood_style": {"type": "string"}}, "required": ["furniture_type", "x", "y"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "rc_check_task",
             "description": "Evaluate whether the active room currently satisfies its bound TaskSpec (or RoboCasa native success check).",
             "parameters": {"type": "object", "properties": {}},
@@ -479,7 +497,9 @@ class StudioState:
                 width_m=float(args.get("width_m", 4.2)),
                 depth_m=float(args.get("depth_m", 3.6)),
                 style_id=int(args.get("style_id", 3)),
-                zones=args.get("zones") or {},
+                room_type=str(args.get("room_type", "kitchen")),
+            zones=args.get("zones"),
+            furniture=args.get("furniture"),
                 objects=args.get("objects") or [],
             )
             if res.get("ok"):
@@ -704,6 +724,12 @@ class StudioState:
 
         if name == "rc_define_task":
             return rc_define_task(wid, goals=args.get("goals") or [], language=str(args.get("language", "")))
+
+        if name == "rc_search_assets":
+            return rc_search_assets(query=str(args.get("query", "")), room_type=str(args.get("room_type", "")), source=str(args.get("source", "")), kind=str(args.get("kind", "")), limit=int(args.get("limit", 25)))
+
+        if name == "rc_add_furniture":
+            return rc_add_furniture(wid, furniture_type=str(args["furniture_type"]), name=args.get("name"), x=float(args["x"]), y=float(args["y"]), yaw_deg=float(args.get("yaw_deg", 0.0)), wood_style=str(args.get("wood_style", "oak")))
 
         if name == "rc_check_task":
             return rc_check_task(wid)

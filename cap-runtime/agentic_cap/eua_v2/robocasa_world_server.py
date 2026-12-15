@@ -40,6 +40,8 @@ if str(THIS_DIR) not in sys.path:
 from room_compiler import CompositionalRoomSpec
 from rule_engine import evaluate_rules, repair_objects_to_valid_surfaces, solve_rules
 from task_verifier import evaluate_task_spec, set_live_lighting, set_live_physics, _resolve_fixture, _resolve_obj_pos
+from furniture_library import compile_furniture_mjcf, get_room_preset
+from asset_catalog import search_catalog, resolve_gso_mjcf
 from robocasa_data_collector import (
     CAMERAS,
     EpisodeRecorder,
@@ -85,6 +87,9 @@ class LiveWorld:
         self.last_execution_ok: bool = False
         self.last_dataset_dir: str = ""
         self.custom_task_spec: Optional[Dict[str, Any]] = None
+        self.custom_furniture_meta: Dict[str, Dict[str, Any]] = {}
+        self.room_type: str = 'kitchen'
+        self.room_overview_cam_tag: str = ''
 
     def _settle(self, steps: int = 8) -> None:
         zero = np.zeros(self.env.action_dim, dtype=np.float64)
@@ -141,6 +146,18 @@ class LiveWorld:
                 "size": [round(float(v), 4) for v in size] if size is not None else None,
                 "door_open_fraction": door_frac,
                 "articulated": door_frac is not None,
+            })
+
+        for cf_name, cf in self.custom_furniture_meta.items():
+            fixtures.append({
+                "id": str(cf_name),
+                "type": f"CustomFurniture:{cf.get('type', 'furniture')}",
+                "position": cf.get("pos"),
+                "size": cf.get("size"),
+                "yaw_deg": cf.get("yaw_deg", 0.0),
+                "support_surfaces": cf.get("support_surfaces", {}),
+                "door_open_fraction": None,
+                "articulated": False,
             })
 
         objects: List[Dict[str, Any]] = []
@@ -602,6 +619,8 @@ class LiveWorld:
         self.env.objects[object_id] = custom_obj
         self.env.model.merge_objects([custom_obj])
         xml = self.env.model.get_xml()
+        if self.room_overview_cam_tag and 'name="room_overview"' not in xml:
+            xml = xml.replace("<worldbody>", "<worldbody>\n    " + self.room_overview_cam_tag, 1)
         self.env.reset_from_xml_string(xml)
         self._migrate_live_state(saved)
 
@@ -689,6 +708,46 @@ class LiveWorld:
             self.restore(base_snap)
             self.snapshots.pop(base_snap, None)
 
+    def add_furniture(self, furniture_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        from robosuite.models.objects import MujocoXMLObject
+        import math as _m
+
+        ftype = str(furniture_cfg.get("type", "coffee_table"))
+        fname = str(furniture_cfg.get("name") or f"{ftype}_{len(self.custom_furniture_meta) + 1}")
+        fx = float(furniture_cfg.get("x", 2.0))
+        fy = float(furniture_cfg.get("y", -1.8))
+        fyaw = float(furniture_cfg.get("yaw_deg", 0.0))
+        meta = compile_furniture_mjcf(
+            furniture_type=ftype,
+            name=fname,
+            x=fx,
+            y=fy,
+            yaw_deg=fyaw,
+            width=furniture_cfg.get("width"),
+            depth=furniture_cfg.get("depth"),
+            height=furniture_cfg.get("height"),
+            wood_style=str(furniture_cfg.get("wood_style", "oak")),
+            fabric_rgba=str(furniture_cfg.get("fabric_rgba", "0.28 0.35 0.44 1")),
+            accent_rgba=str(furniture_cfg.get("accent_rgba", "0.80 0.50 0.28 1")),
+            out_dir=self.work_dir / "furniture_mjcf",
+        )
+        saved = self._capture_live_state()
+        fobj = MujocoXMLObject(fname=meta["mjcf_path"], name=fname, joints=None)
+        body = fobj.get_obj()
+        body.set("pos", f"{fx:.4f} {fy:.4f} 0.0")
+        body.set("euler", f"0 0 {_m.radians(fyaw):.5f}")
+        self.env.model.merge_objects([fobj])
+        xml = self.env.model.get_xml()
+        if self.room_overview_cam_tag and 'name="room_overview"' not in xml:
+            xml = xml.replace("<worldbody>", "<worldbody>\n    " + self.room_overview_cam_tag, 1)
+        self.env.reset_from_xml_string(xml)
+        self._migrate_live_state(saved)
+        self._settle(4)
+        self.custom_furniture_meta[fname] = meta
+        self.revision += 1
+        self.edit_history.append({"rev": self.revision, "op": "add_furniture", "name": fname, "type": ftype})
+        return {"ok": True, "world_id": self.world_id, "revision": self.revision, "furniture": meta}
+
     def set_physics(
         self,
         target_id: str,
@@ -719,14 +778,14 @@ class LiveWorld:
 
     def define_task(self, goals: List[Dict[str, Any]], language: str = "") -> Dict[str, Any]:
         self.custom_task_spec = {"language": language, "goals": goals}
-        ev = evaluate_task_spec(self.env, self.custom_task_spec)
+        ev = evaluate_task_spec(self.env, self.custom_task_spec, custom_furniture=self.custom_furniture_meta)
         self.revision += 1
         self.edit_history.append({"rev": self.revision, "op": "define_task", "language": language, "num_goals": len(goals)})
         return {"ok": True, "world_id": self.world_id, "revision": self.revision, "task_spec": self.custom_task_spec, "initial_eval": ev}
 
     def check_task(self) -> Dict[str, Any]:
         if self.custom_task_spec:
-            ev = evaluate_task_spec(self.env, self.custom_task_spec)
+            ev = evaluate_task_spec(self.env, self.custom_task_spec, custom_furniture=self.custom_furniture_meta)
             return {"world_id": self.world_id, "revision": self.revision, "mode": "custom_task_verifier", **ev}
         ok = bool(self.env._check_success()) if hasattr(self.env, "_check_success") else False
         return {"ok": ok, "world_id": self.world_id, "revision": self.revision, "mode": "robocasa_native"}
@@ -757,6 +816,16 @@ class LiveWorld:
         self._settle(1)
         pil_imgs = []
         saved = {}
+        try:
+            if "room_overview" in self.env.sim.model.camera_names:
+                ov = self.env.sim.render(camera_name="room_overview", width=384, height=288)
+                ov_im = Image.fromarray(np.flipud(ov).copy())
+                ov_p = self.work_dir / f"{tag}_rev{self.revision}_room_overview.png"
+                ov_im.save(ov_p)
+                saved["room_overview"] = str(ov_p)
+                pil_imgs.append(ov_im)
+        except Exception:
+            pass
         for cam, _ in CAMERAS:
             key = f"{cam}_image"
             if key in self.obs:
@@ -895,11 +964,29 @@ class LiveWorld:
             cname = str(g0.get("container") or g0.get("target") or g0.get("fixture") or "")
             obj_p = _resolve_obj_pos(self.env, oid)
             _, fx = _resolve_fixture(self.env, cname)
-            if obj_p is not None and fx is not None:
+            cfx = None
+            if fx is None and self.custom_furniture_meta:
+                ql = cname.lower()
+                for ck, cv in self.custom_furniture_meta.items():
+                    if ql == ck.lower() or ql in ck.lower() or ql in str(cv.get("type", "")).lower():
+                        cfx = cv
+                        break
+            if obj_p is not None and (fx is not None or cfx is not None):
                 rec = EpisodeRecorder(self.env)
                 obs = self.obs
-                dest_p = np.asarray(fx.pos, dtype=float)
-                drop_dz = 0.12 if str(g0.get("predicate", "inside")).lower() == "inside" else float(fx.size[2]) * 0.5 + 0.08
+                if fx is not None:
+                    dest_p = np.asarray(fx.pos, dtype=float)
+                    drop_dz = 0.12 if str(g0.get("predicate", "inside")).lower() == "inside" else float(fx.size[2]) * 0.5 + 0.08
+                else:
+                    # Drop on custom furniture top surface (e.g. coffee_table / study_desk / bookshelf)
+                    surfs = cfx.get("support_surfaces") or {}
+                    s0 = surfs.get("top") or (next(iter(surfs.values())) if surfs else None)
+                    if s0 is not None:
+                        dest_p = np.asarray(s0["center"], dtype=float)
+                        drop_dz = 0.08
+                    else:
+                        dest_p = np.array([cfx["pos"][0], cfx["pos"][1], float(cfx["size"][2])], dtype=float)
+                        drop_dz = 0.08
                 obs = _move_base_to_xy(rec, obs, obj_p[:2], grip=-1.0, standoff=0.46)
                 obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, 0.14]), grip=-1.0)
                 obs = _move_eef_to(rec, obs, obj_p + np.array([0.0, 0.0, -0.010]), grip=-1.0)
@@ -914,7 +1001,7 @@ class LiveWorld:
                 obs = _hold_grip(rec, obs, grip=-1.0, steps=18)
                 obs = _move_eef_to(rec, obs, np.array([dest_p[0], dest_p[1], lift_z]), grip=-1.0, max_steps=35)
                 self.obs = obs
-                ev = evaluate_task_spec(self.env, self.custom_task_spec)
+                ev = evaluate_task_spec(self.env, self.custom_task_spec, custom_furniture=self.custom_furniture_meta)
                 ok = bool(ev["ok"])
                 meta = {
                     "world_id": self.world_id,
@@ -975,6 +1062,8 @@ class WorldManager:
                 return {"ok": True, "active_worlds": sorted(self._worlds.keys())}
             if action == "create_world":
                 return self._create_world(payload)
+            if action == "search_assets":
+                return search_catalog(query=str(payload.get("query", "")), room_type=str(payload.get("room_type", "")), source=str(payload.get("source", "")), kind=str(payload.get("kind", "")), limit=int(payload.get("limit", 30)))
             if action == "create_custom_room":
                 return self._create_custom_room(payload)
             if action == "close_world":
@@ -1048,6 +1137,8 @@ class WorldManager:
                     axes=payload.get("axes"),
                     target_object=payload.get("target_object"),
                 )
+            if action == "add_furniture":
+                return w.add_furniture(payload.get("furniture") or payload)
             if action == "set_physics":
                 return w.set_physics(
                     target_id=str(payload["target_id"]),
@@ -1086,17 +1177,22 @@ class WorldManager:
             return {"ok": False, "error": f"Unknown action: {action}"}
 
     def _create_custom_room(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        import math as _m
         import robosuite
         import robocasa  # noqa: F401
         from robosuite.controllers import load_composite_controller_config
+        from robosuite.models.objects import MujocoXMLObject
 
         wid = str(payload.get("world_id") or f"custom_room_{int(time.time())}")
         if wid in self._worlds:
             self._worlds.pop(wid).env.close()
 
-        width_m = float(payload.get("width_m", 4.2))
-        depth_m = float(payload.get("depth_m", 3.6))
-        height_m = float(payload.get("height_m", 3.0))
+        room_type = str(payload.get("room_type") or "kitchen").strip().lower()
+        default_w = 5.2 if room_type == "open_living_kitchen" else (4.6 if room_type in ("living_room", "study", "bedroom") else 4.2)
+        default_d = 4.6 if room_type == "open_living_kitchen" else (4.0 if room_type in ("living_room", "study", "bedroom") else 3.6)
+        width_m = float(payload.get("width_m") or default_w)
+        depth_m = float(payload.get("depth_m") or default_d)
+        height_m = float(payload.get("height_m") or 3.0)
         style_id = int(payload.get("style_id", 3))
         seed = int(payload.get("seed", 42))
         robot = str(payload.get("robot", "PandaOmron"))
@@ -1104,18 +1200,25 @@ class WorldManager:
         w_px = int(payload.get("width", 384))
         h_px = int(payload.get("height", 288))
         work_dir = Path(payload.get("work_dir") or f"/tmp/robocasa_worlds/{wid}")
+        work_dir.mkdir(parents=True, exist_ok=True)
 
-        spec = CompositionalRoomSpec(width_m=width_m, depth_m=depth_m, height_m=height_m, style_id=style_id)
-        zones = payload.get("zones") or {}
-        if not zones:
-            # Sensible minimal default if caller omitted zones
+        preset = get_room_preset(room_type, width_m=width_m, depth_m=depth_m) if room_type != "kitchen" else {"zones": {}, "furniture": [], "robot_spawn": None}
+        zones = payload.get("zones")
+        if zones is None:
+            zones = preset.get("zones") or {}
+        if not zones and room_type == "kitchen":
             zones = {
                 "north": {
                     "bottom_items": [{"type": "counter", "width": 0.9}, {"type": "sink", "width": 0.95}, {"type": "stove", "width": 0.76}, {"type": "counter", "width": 0.9}],
                     "top_items": [{"type": "hinge_cabinet", "width": 0.9}, {"type": "hinge_cabinet", "width": 0.95}, {"type": "microwave", "width": 0.76}, {"type": "hinge_cabinet", "width": 0.9}],
                 }
             }
-        for wall_name, zcfg in zones.items():
+        furniture_list = payload.get("furniture")
+        if furniture_list is None:
+            furniture_list = preset.get("furniture") or []
+
+        spec = CompositionalRoomSpec(width_m=width_m, depth_m=depth_m, height_m=height_m, style_id=style_id)
+        for wall_name, zcfg in (zones or {}).items():
             spec.add_wall_zone(
                 wall=wall_name,
                 bottom_items=zcfg.get("bottom_items") or zcfg.get("bottom") or [],
@@ -1148,49 +1251,186 @@ class WorldManager:
         obs = env.reset()
         lw = LiveWorld(
             world_id=wid,
-            task="CustomFromScratchRoom",
+            task=f"CustomFromScratch:{room_type}",
             robot=robot,
             env=env,
             obs=obs,
-            layout_id=-99,  # custom from-scratch room (not a preset layout!)
+            layout_id=-99,
             style_id=style_id,
             seed=seed,
             obj_registries=regs,
             work_dir=work_dir,
         )
-        lw._settle(5)
-        # Optional initial objects placed on the first counter in the custom room
+        lw.room_type = room_type
+        lw._settle(3)
+
+        # Split objects into RoboCasa native counter objects vs GSO/furniture-surface objects
         init_objs = payload.get("objects") or []
-        if init_objs:
+        rc_counter_objs = []
+        gso_or_surface_objs = []
+        counters = [k for k in env.fixtures if "counter" in k.lower() and "sink" not in k.lower()]
+        for idx, oc in enumerate(init_objs):
+            if isinstance(oc, str):
+                cat, oname, surf = oc, f"{oc.split(':')[-1]}_{idx + 1:02d}", None
+            else:
+                cat = str(oc.get("category") or oc.get("id") or "apple")
+                oname = str(oc.get("name") or f"{cat.split(':')[-1]}_{idx + 1:02d}")
+                surf = oc.get("surface")
+            gso_hit = resolve_gso_mjcf(cat.replace("gso:", "")) if (cat.startswith("gso:") or surf or not counters) else None
+            if gso_hit is not None:
+                gso_or_surface_objs.append({"name": oname, "mjcf_path": gso_hit["mjcf_path"], "surface": surf, "category": cat})
+            elif counters and not surf:
+                rc_counter_objs.append({"name": oname, "category": cat})
+            else:
+                # Fallback: try GSO lookup by category, else apple/mug
+                gso_fb = resolve_gso_mjcf(cat) or resolve_gso_mjcf("mug")
+                if gso_fb is not None:
+                    gso_or_surface_objs.append({"name": oname, "mjcf_path": gso_fb["mjcf_path"], "surface": surf, "category": cat})
+
+        # Place RoboCasa native objects on kitchen counters if any
+        if rc_counter_objs and counters:
             ep_meta = copy.deepcopy(env.get_ep_meta())
             ep_meta.setdefault("object_cfgs", [])
-            # Find first counter fixture to place objects on
-            counters = [k for k in env.fixtures if "counter" in k.lower() and "sink" not in k.lower()]
-            ref_counter = counters[0] if counters else next(iter(env.fixtures.keys()))
-            for idx, oc in enumerate(init_objs):
-                cat = oc if isinstance(oc, str) else str(oc.get("category", "apple"))
-                oname = f"{cat}_{idx + 1:02d}" if isinstance(oc, str) else str(oc.get("name") or f"{cat}_{idx + 1:02d}")
+            ref_counter = counters[0]
+            for oc in rc_counter_objs:
                 ep_meta["object_cfgs"].append({
-                    "name": oname,
+                    "name": oc["name"],
                     "type": "object",
-                    "obj_groups": cat,
+                    "obj_groups": oc["category"],
                     "placement": {"fixture": ref_counter, "size": (0.55, 0.35), "pos": (0.0, 0.0)},
                 })
             env.set_ep_meta(ep_meta)
             lw.obs = env.reset()
-            lw._settle(6)
+            lw._settle(4)
+
+        # Compile & batch-merge all non-kitchen architectural furniture + GSO 3D-scanned objects + room_overview camera!
+        merge_list = []
+        furniture_meta: Dict[str, Dict[str, Any]] = {}
+        for fidx, fcfg in enumerate(furniture_list):
+            ftype = str(fcfg.get("type", "coffee_table"))
+            fname = str(fcfg.get("name") or f"{ftype}_{fidx + 1}")
+            fx = float(fcfg.get("x", width_m * 0.5))
+            fy = float(fcfg.get("y", -depth_m * 0.5))
+            fyaw = float(fcfg.get("yaw_deg", 0.0))
+            meta = compile_furniture_mjcf(
+                furniture_type=ftype,
+                name=fname,
+                x=fx,
+                y=fy,
+                yaw_deg=fyaw,
+                width=fcfg.get("width"),
+                depth=fcfg.get("depth"),
+                height=fcfg.get("height"),
+                wood_style=str(fcfg.get("wood_style", "oak")),
+                fabric_rgba=str(fcfg.get("fabric_rgba", "0.28 0.35 0.44 1")),
+                accent_rgba=str(fcfg.get("accent_rgba", "0.80 0.50 0.28 1")),
+                out_dir=work_dir / "furniture_mjcf",
+            )
+            fobj = MujocoXMLObject(fname=meta["mjcf_path"], name=fname, joints=None)
+            body = fobj.get_obj()
+            body.set("pos", f"{fx:.4f} {fy:.4f} 0.0")
+            body.set("euler", f"0 0 {_m.radians(fyaw):.5f}")
+            merge_list.append(fobj)
+            furniture_meta[fname] = meta
+
+        # Build list of available furniture surfaces for GSO object placement
+        def _resolve_surface(surf_spec: Optional[str], idx: int) -> Tuple[float, float, float]:
+            if surf_spec:
+                parts = surf_spec.split(".")
+                fk = parts[0]
+                sk = parts[1] if len(parts) > 1 else None
+                for k, m in furniture_meta.items():
+                    if fk.lower() in k.lower() or fk.lower() in m["type"].lower():
+                        surfs = m.get("support_surfaces") or {}
+                        s = surfs.get(sk) if sk else (surfs.get("top") or (next(iter(surfs.values())) if surfs else None))
+                        if s:
+                            cx, cy, cz = s["center"]
+                            dx = ((idx % 3) - 1) * 0.18
+                            return cx + dx, cy, cz + 0.015
+            # Default: primary table/desk surface
+            for pref in ("coffee_table", "study_desk", "dining_table", "nightstand", "tv_console", "bookshelf"):
+                for k, m in furniture_meta.items():
+                    if pref in m["type"]:
+                        surfs = m.get("support_surfaces") or {}
+                        s = surfs.get("top") or (next(iter(surfs.values())) if surfs else None)
+                        if s:
+                            cx, cy, cz = s["center"]
+                            dx = ((idx % 3) - 1) * 0.20
+                            return cx + dx, cy, cz + 0.015
+            return width_m * 0.5, -depth_m * 0.5, 0.50
+
+        saved_state = lw._capture_live_state()
+        placed_gso: List[Tuple[str, Tuple[float, float, float]]] = []
+        for gidx, gcfg in enumerate(gso_or_surface_objs):
+            gname = gcfg["name"]
+            gobj = MujocoXMLObject(fname=gcfg["mjcf_path"], name=gname, joints=[dict(type="free", damping="0.0005")])
+            env.objects[gname] = gobj
+            merge_list.append(gobj)
+            placed_gso.append((gname, _resolve_surface(gcfg.get("surface"), gidx)))
+        if merge_list:
+            env.model.merge_objects(merge_list)
+        xml = env.model.get_xml()
+        # Inject wide-angle corner room_overview camera looking toward room center!
+        cam_x, cam_y, cam_z = round(width_m * 0.88, 3), round(-depth_m * 0.88, 3), round(min(2.55, height_m - 0.35), 3)
+        # Compute xyaxes pointing from (cam_x, cam_y, cam_z) toward (width_m*0.45, -depth_m*0.42, 0.72)
+        tgt = np.array([width_m * 0.45, -depth_m * 0.42, 0.72], dtype=np.float64)
+        eye = np.array([cam_x, cam_y, cam_z], dtype=np.float64)
+        fwd = tgt - eye
+        fwd = fwd / max(1e-6, np.linalg.norm(fwd))
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right = right / max(1e-6, np.linalg.norm(right))
+        up = np.cross(right, fwd)
+        xyaxes = f"{right[0]:.4f} {right[1]:.4f} {right[2]:.4f} {up[0]:.4f} {up[1]:.4f} {up[2]:.4f}"
+        cam_tag = f'<camera name="room_overview" pos="{cam_x} {cam_y} {cam_z}" xyaxes="{xyaxes}" fovy="58"/>'
+        lw.room_overview_cam_tag = cam_tag
+        if 'name="room_overview"' not in xml:
+            xml = xml.replace("<worldbody>", "<worldbody>\n    " + cam_tag, 1)
+        env.reset_from_xml_string(xml)
+        lw._migrate_live_state(saved_state)
+
+        # Position GSO objects cleanly onto their furniture support surfaces
+        for gname, (gx, gy, gz) in placed_gso:
+            gobj = env.objects[gname]
+            jname = gobj.joints[0]
+            q = np.array([gx, gy, gz, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            env.sim.data.set_joint_qpos(jname, q)
+            env.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
+
+        # Position robot base cleanly for non-kitchen rooms if preset provides spawn
+        rspawn = payload.get("robot_spawn") or preset.get("robot_spawn")
+        if rspawn and len(rspawn) == 3:
+            try:
+                base_j = env.robots[0].robot_model.joints[0]
+                # PandaOmron mobile base has 3 planar joints (x, y, yaw)
+                m = env.sim.model
+                for j in range(m.njnt):
+                    jn = m.joint_id2name(j) or ""
+                    if "mobilebase0_joint_mobile_side" in jn:
+                        env.sim.data.qpos[m.jnt_qposadr[j]] = float(rspawn[0])
+                    elif "mobilebase0_joint_mobile_forward" in jn:
+                        env.sim.data.qpos[m.jnt_qposadr[j]] = float(rspawn[1])
+                    elif "mobilebase0_joint_mobile_yaw" in jn:
+                        env.sim.data.qpos[m.jnt_qposadr[j]] = float(rspawn[2])
+            except Exception:
+                pass
+        env.sim.forward()
+        lw.custom_furniture_meta = furniture_meta
+        lw._settle(12)
 
         lw.snapshot("init")
         self._worlds[wid] = lw
         obs_res = lw.observe(tag="init", include_b64=bool(payload.get("include_b64", True)))
         g = lw.world_graph()
         g["from_scratch"] = True
+        g["room_type"] = room_type
         g["room_dimensions_m"] = [width_m, depth_m, height_m]
-        g["zones_declared"] = sorted(list(zones.keys()))
+        g["zones_declared"] = sorted(list((zones or {}).keys()))
+        g["custom_furniture_count"] = len(furniture_meta)
         return {
             "ok": True,
             "world_id": wid,
             "from_scratch": True,
+            "room_type": room_type,
             "world_graph": g,
             "panel_path": obs_res.get("panel_path", ""),
             "_image_b64": obs_res.get("_image_b64", ""),

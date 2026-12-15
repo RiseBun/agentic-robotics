@@ -284,7 +284,9 @@ def rc_design_room_from_scratch(
     depth_m: float = 3.6,
     height_m: float = 3.0,
     style_id: int = 3,
+    room_type: str = "kitchen",
     zones: Optional[Dict[str, Any]] = None,
+    furniture: Optional[List[Dict[str, Any]]] = None,
     objects: Optional[List[Any]] = None,
     stools: Optional[List[Dict[str, Any]]] = None,
     seed: int = 42,
@@ -300,7 +302,9 @@ def rc_design_room_from_scratch(
             "depth_m": depth_m,
             "height_m": height_m,
             "style_id": style_id,
-            "zones": zones or {},
+            "room_type": room_type,
+            "zones": zones,
+            "furniture": furniture,
             "objects": objects or [],
             "stools": stools or [],
             "seed": seed,
@@ -373,3 +377,49 @@ def rc_define_task(world_id: str, goals: List[Dict[str, Any]], language: str = "
 
 def rc_check_task(world_id: str) -> Dict[str, Any]:
     return _post_world("check_task", {"world_id": world_id}, timeout=30)
+
+
+def rc_search_assets(
+    query: str = "",
+    room_type: str = "",
+    source: str = "",
+    kind: str = "",
+    limit: int = 30,
+) -> Dict[str, Any]:
+    return _post_world(
+        "search_assets",
+        {"query": query, "room_type": room_type, "source": source, "kind": kind, "limit": limit},
+        timeout=30,
+    )
+
+
+def rc_add_furniture(
+    world_id: str,
+    furniture_type: str,
+    name: Optional[str] = None,
+    x: float = 2.0,
+    y: float = -1.8,
+    yaw_deg: float = 0.0,
+    width: Optional[float] = None,
+    depth: Optional[float] = None,
+    height: Optional[float] = None,
+    wood_style: str = "oak",
+) -> Dict[str, Any]:
+    return _post_world(
+        "add_furniture",
+        {
+            "world_id": world_id,
+            "furniture": {
+                "type": furniture_type,
+                "name": name,
+                "x": x,
+                "y": y,
+                "yaw_deg": yaw_deg,
+                "width": width,
+                "depth": depth,
+                "height": height,
+                "wood_style": wood_style,
+            },
+        },
+        timeout=60,
+    )
