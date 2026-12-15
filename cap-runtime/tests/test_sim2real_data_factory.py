@@ -4,22 +4,25 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import h5py
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from agentic_cap.scene_factory.asset_catalog import CANONICAL_QUAT_WXYZ, load_catalog
-from agentic_cap.scene_factory.domain_randomization import (
-    HOLDOUT_TABLE_TEXTURES,
-    HOLDOUT_WALL_TEXTURES,
-    TRAIN_TABLE_TEXTURES,
-    TRAIN_WALL_TEXTURES,
-    apply_dr_to_scene,
-    sample_dr_config,
-)
-from agentic_cap.scene_factory.layout_solver import compile_scene
-from agentic_cap.scene_factory.mimic_generator import compute_7dof_delta_eef
-from agentic_cap.scene_factory.pipeline import ASSETS
+try:
+    import h5py
+    from agentic_cap.scene_factory.asset_catalog import CANONICAL_QUAT_WXYZ, load_catalog
+    from agentic_cap.scene_factory.domain_randomization import (
+        HOLDOUT_TABLE_TEXTURES,
+        HOLDOUT_WALL_TEXTURES,
+        TRAIN_TABLE_TEXTURES,
+        TRAIN_WALL_TEXTURES,
+        apply_dr_to_scene,
+        sample_dr_config,
+    )
+    from agentic_cap.scene_factory.layout_solver import compile_scene
+    from agentic_cap.scene_factory.mimic_generator import compute_7dof_delta_eef
+    from agentic_cap.scene_factory.pipeline import ASSETS
+except ImportError as _exc:
+    raise unittest.SkipTest(f"Optional sim/h5py dependency not installed in protocol CI: {_exc}")
 
 
 class Sim2RealDataFactoryTests(unittest.TestCase):
