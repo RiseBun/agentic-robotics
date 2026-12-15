@@ -27,6 +27,7 @@ Mandatory Workflow:
 3. Use `checkpoint` before risky edits.
 4. Actively inspect your world:
    - Call `measure_distance` between nearby objects/fixtures to check horizontal clearance (>= 30mm).
+   - For full multi-zone kitchen room environments (stove, sink, microwave, fridge, cabinets, mobile PandaOmron), call `search_robocasa_kitchens` then `build_robocasa_kitchen_env` (with layout_id=-1, style_id=-1 to auto-select compatible kitchens) and visually inspect the returned multi-view kitchen render.
    - Call `observe_world` to visually inspect the rendered multi-view MuJoCo images (front-iso + wrist overhead).
    - Call `verify_physics` to run full MuJoCo settling + 6-pillar functional asset probes.
    - Call `check_reachability` on the task target and destination objects (must have IK error < 12mm).
@@ -65,8 +66,17 @@ def _call_vllm(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last_err = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:
+            last_err = exc
+            if attempt < 3:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise last_err
 
 
 def run_eua_v2_loop(

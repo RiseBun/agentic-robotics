@@ -473,6 +473,20 @@ class EUAWorldToolbox:
         self.spatial_constraints: list[SpatialConstraint] = []
 
     def acceptance(self):
+        rc = getattr(self, "last_robocasa_env", None)
+        if rc and rc.get("ok") and not self.world.objects and not self.world.fixtures:
+            sc = rc.get("scene") or {}
+            return {
+                "ok": True,
+                "mode": "robocasa_full_kitchen",
+                "revision": self.revision,
+                "task": rc.get("task"),
+                "layout_id": sc.get("layout_id"),
+                "style_id": sc.get("style_id"),
+                "num_fixtures": sc.get("num_fixtures", 0),
+                "num_objects": sc.get("num_objects", 0),
+                "missing": [],
+            }
         task = self.world.task
         missing = []
         if not self.last_physics_ok:
@@ -1188,6 +1202,19 @@ class EUAWorldToolbox:
         )
         if res.get("ok"):
             self.last_robocasa_env = res
+            panel_p = res.get("panel_path")
+            if panel_p and Path(panel_p).exists():
+                self.rendered_images.append(panel_p)
+                try:
+                    import base64, io
+                    from PIL import Image
+                    im = Image.open(panel_p).convert("RGB")
+                    im.thumbnail((1024, 512))
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=82)
+                    res["_image_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+                except Exception:
+                    pass
         return res
 
     def tool_save_skill_memory(

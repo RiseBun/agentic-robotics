@@ -45,13 +45,17 @@ def cmd_catalog(args: argparse.Namespace) -> Dict[str, Any]:
     from robocasa.models.fixtures.fixture import FixtureType
     from robocasa.models.objects.kitchen_objects import OBJ_CATEGORIES
 
+    import re
     q = (args.query or "").strip().lower()
+    toks = [tok for tok in re.findall(r"[a-z0-9_]+", q) if len(tok) >= 2]
     tasks = sorted(REGISTERED_KITCHEN_ENVS.keys())
-    if q:
-        tasks = [t for t in tasks if q in t.lower()]
+    if toks:
+        scored = [(sum(1 for tok in toks if tok in t.lower()), t) for t in tasks]
+        tasks = [t for sc, t in sorted(scored, key=lambda x: (-x[0], x[1])) if sc > 0]
     cats = sorted(OBJ_CATEGORIES.keys())
-    if q:
-        cats = [c for c in cats if q in c.lower()]
+    if toks:
+        scored_c = [(sum(1 for tok in toks if tok in c.lower()), c) for c in cats]
+        cats = [c for sc, c in sorted(scored_c, key=lambda x: (-x[0], x[1])) if sc > 0]
     return {
         "ok": True,
         "robocasa_version": getattr(robocasa, "__version__", "unknown"),
@@ -132,6 +136,12 @@ def cmd_build(args: argparse.Namespace) -> Dict[str, Any]:
         kwargs["layout_ids"] = args.layout_id
     if args.style_id >= 0:
         kwargs["style_ids"] = args.style_id
+    else:
+        # If generative_textures not yet extracted, restrict random styles to standard styles 1..12
+        import robocasa as _rc
+        gt_dir = Path(_rc.__path__[0]) / "models" / "assets" / "generative_textures"
+        if not gt_dir.exists():
+            kwargs["style_ids"] = list(range(1, 13))
     try:
         ctrl = load_composite_controller_config(robot=args.robot)
         if ctrl is not None:
