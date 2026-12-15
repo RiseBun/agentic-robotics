@@ -317,6 +317,39 @@ EUA_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_robocasa_kitchens",
+            "description": "Search the full multi-zone RoboCasa 1.0.1 kitchen simulator (374 tasks, 66 layouts x 61 styles, 27 interactive appliance/fixture types, 198 Lightwheel/Objaverse object categories).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword filter e.g. 'microwave', 'cabinet', 'coffee', 'fridge', 'stove'"},
+                    "limit": {"type": "integer", "default": 20},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "build_robocasa_kitchen_env",
+            "description": "Instantiate, settle, and multi-view render a full multi-zone RoboCasa 1.0.1 kitchen environment with a mobile Franka PandaOmron robot (use layout_id=-1, style_id=-1 to auto-select a compatible layout/style).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Registered RoboCasa task name e.g. 'OpenCabinet', 'PickPlaceCounterToCabinet', 'OpenMicrowave', 'PrepareCoffee'"},
+                    "layout_id": {"type": "integer", "default": -1},
+                    "style_id": {"type": "integer", "default": -1},
+                    "seed": {"type": "integer", "default": 42},
+                    "robot": {"type": "string", "default": "PandaOmron"},
+                    "obj_registries": {"type": "string", "default": "lightwheel"},
+                },
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "save_skill_memory",
             "description": "Save the verified world design and lessons learned into persistent SkillMemoryBank (call ONLY after verify_physics passes).",
             "parameters": {
@@ -1128,6 +1161,34 @@ class EUAWorldToolbox:
             if pnode.parent_id == "table" and pnode.object_id in solved:
                 pnode.local_xy = solved[pnode.object_id]
         return {"ok": bool(info["ok"]), "solver": info, "solved_xy": {k: v for k, v in solved.items() if k not in fixed_ids}}
+
+    def tool_search_robocasa_kitchens(self, query: str = "", limit: int = 20) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import query_robocasa_catalog
+        return query_robocasa_catalog(query=query, limit=int(limit))
+
+    def tool_build_robocasa_kitchen_env(
+        self,
+        task: str = "OpenCabinet",
+        layout_id: int = -1,
+        style_id: int = -1,
+        seed: int = 42,
+        robot: str = "PandaOmron",
+        obj_registries: str = "lightwheel",
+    ) -> dict[str, Any]:
+        from agentic_cap.eua_v2.robocasa_bridge import build_robocasa_kitchen
+        out_dir = str(Path(self.work_dir) / f"robocasa_{task}_s{seed}")
+        res = build_robocasa_kitchen(
+            out_dir=out_dir,
+            task=task,
+            robot=robot,
+            layout_id=int(layout_id),
+            style_id=int(style_id),
+            seed=int(seed),
+            obj_registries=obj_registries,
+        )
+        if res.get("ok"):
+            self.last_robocasa_env = res
+        return res
 
     def tool_save_skill_memory(
         self,
