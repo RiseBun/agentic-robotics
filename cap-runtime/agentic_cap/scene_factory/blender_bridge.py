@@ -127,6 +127,9 @@ def create_revolved_asset(
     )
 
 
+DEFAULT_MATPOOL_HOST = "matpool"
+DEFAULT_MATPOOL_BLENDER_DIR = "/root/eua-blender"
+DEFAULT_MATPOOL_PYTHON = "/root/miniconda3/bin/python3"
 DEFAULT_QZ_HOST = "qz-host"
 DEFAULT_4090_JOB_ID = "job-a1fbb3ee-a86a-4b3c-8c29-27c862917c61"
 DEFAULT_4090_BLENDER_DIR = "/inspire/hdd/project/natural-physical-feedback/rssx26043/eua-blender"
@@ -378,6 +381,44 @@ def compile_blender_bundle_to_assetspecs(
     return specs
 
 
+def build_asset_remote_matpool(
+    recipe: dict[str, Any],
+    out_dir: str | Path,
+    *,
+    ssh_host: str = DEFAULT_MATPOOL_HOST,
+    remote_blender_dir: str = DEFAULT_MATPOOL_BLENDER_DIR,
+    remote_python: str = DEFAULT_MATPOOL_PYTHON,
+) -> list[AssetSpec]:
+    """Dispatch a Blender 5.0 (bpy) modeling recipe directly to the x86-64 Matpool RTX 3090 node
+    over passwordless SSH (zero qzcli proxy needed) and compile with segmented hollow collisions."""
+    import base64
+    import io
+    import tarfile
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    name = recipe["name"]
+    recipe_b64 = base64.b64encode(json.dumps(recipe).encode("utf-8")).decode("ascii")
+    remote_script = (
+        f"set -e; BASE={remote_blender_dir}; OUT=$BASE/outputs/{name}; mkdir -p $OUT; "
+        f"echo {recipe_b64} | base64 -d > $OUT/recipe.json; "
+        f"{remote_python} $BASE/blender_worker.py -- --recipe $OUT/recipe.json --out $OUT >/dev/null; "
+        f"tar -czf - -C $BASE/outputs {name}"
+    )
+    res = subprocess.run(["ssh", "-o", "ServerAliveInterval=30", ssh_host, remote_script], capture_output=True, check=True)
+    with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:gz") as tf:
+        tf.extractall(out)
+
+    rgba = tuple(float(v) for v in recipe.get("color_rgb", [0.16, 0.42, 0.82])[:3]) + (1.0,)
+    return compile_blender_bundle_to_assetspecs(
+        out / name,
+        name=name,
+        visual_name=recipe.get("visual_name", name.replace("_", " ")),
+        material=recipe.get("material", "ceramic"),
+        color_rgba=rgba,
+    )
+
+
 def build_asset_remote_4090(
     recipe: dict[str, Any],
     out_dir: str | Path,
@@ -385,7 +426,11 @@ def build_asset_remote_4090(
     qz_host: str = DEFAULT_QZ_HOST,
     job_id: str = DEFAULT_4090_JOB_ID,
     remote_blender_dir: str = DEFAULT_4090_BLENDER_DIR,
+    prefer_matpool: bool = True,
 ) -> list[AssetSpec]:
+    """Build custom 3D asset on remote x86-64 Blender GPU worker (defaults to direct Matpool RTX 3090)."""
+    if prefer_matpool:
+        return build_asset_remote_matpool(recipe, out_dir)
     """Dispatch a Blender 4.2 modeling recipe to the remote x86-64 RTX 4090 node via `qzcli worker exec`
     and pull back the generated OBJ bundle (zero reverse tunnel needed)."""
     import base64

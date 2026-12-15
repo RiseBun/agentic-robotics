@@ -17,8 +17,8 @@ import math
 import sys
 from pathlib import Path
 
-import bmesh
 import bpy
+import bmesh
 from mathutils import Matrix
 
 
